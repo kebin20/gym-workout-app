@@ -145,6 +145,16 @@ export function acknowledgeOutbox(
   }
 }
 
+// A definite foreground rejection invalidates only that attempt, not any
+// earlier queued edit the user was trying to resolve.
+export function discardOutboxRevision(
+  kind: OutboxKind,
+  item: OutboxItem<unknown>,
+  storage: Storage,
+) {
+  storage.removeItem(itemKey(kind, item.key, item.revision));
+}
+
 export function blockOutbox(
   kind: OutboxKind,
   item: OutboxItem<unknown>,
@@ -154,7 +164,10 @@ export function blockOutbox(
   const key = itemKey(kind, item.key, item.revision);
   const current = storage.getItem(key);
   if (current && JSON.parse(current).revision === item.revision)
-    storage.setItem(key, JSON.stringify({ ...item, blocked: message }));
+    storage.setItem(
+      key,
+      JSON.stringify({ ...JSON.parse(current), blocked: message }),
+    );
 }
 
 export function migrateWorkoutOutbox<T>(

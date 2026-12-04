@@ -1,6 +1,6 @@
 'use client';
 
-const width = 720;
+import { useChartWidth, weekTickIndices } from './use-chart-layout';
 const height = 300;
 const margin = { top: 18, right: 14, bottom: 36, left: 54 };
 
@@ -19,17 +19,19 @@ export default function ProgressChart({
 }: {
   data: { week: number; volume: number }[];
 }) {
+  const { container, width } = useChartWidth();
   const chartWidth = width - margin.left - margin.right;
   const chartHeight = height - margin.top - margin.bottom;
   const maximum = roundedMaximum(
-    Math.max(0, ...data.map((item) => item.volume)),
+    data.reduce((highest, item) => Math.max(highest, item.volume), 0),
   );
   const slotWidth = chartWidth / Math.max(1, data.length);
   const barWidth = Math.min(42, slotWidth * 0.58);
+  const weekTicks = weekTickIndices(data.length, chartWidth);
   const gridValues = [0, 0.25, 0.5, 0.75, 1];
 
   return (
-    <div className="h-[300px] w-full">
+    <div ref={container} className="h-[300px] w-full min-w-0">
       <svg
         viewBox={`0 0 ${width} ${height}`}
         aria-labelledby="weekly-volume-title weekly-volume-description"
@@ -89,7 +91,7 @@ export default function ProgressChart({
                 rx="6"
                 fill="var(--chart-1)"
               />
-              {index % Math.ceil(data.length / 12) === 0 && (
+              {weekTicks.has(index) && (
                 <text
                   x={x + barWidth / 2}
                   y={height - 12}

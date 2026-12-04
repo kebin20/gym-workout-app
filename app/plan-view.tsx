@@ -68,6 +68,9 @@ export default function PlanView({
       <div className="grid gap-5 lg:grid-cols-3">
         {days.map((day) => {
           const sessionPlan = planForSession(sessionExercises, activeWeek, day);
+          const activeExercises = sessionPlan.filter(
+            (item) => !item.skipped,
+          ).length;
           return (
             <Card key={day} className={dayPresentation[day].ring}>
               <CardHeader>
@@ -77,8 +80,9 @@ export default function PlanView({
                   Day {day}
                 </Badge>
                 <CardTitle className="font-sans">
-                  {sessionPlan.filter((item) => !item.skipped).length} active
-                  exercises
+                  {activeExercises
+                    ? `${activeExercises} active exercises`
+                    : 'Day skipped'}
                 </CardTitle>
                 <CardDescription className="font-sans">
                   {activePhase === 2 && (
@@ -124,7 +128,7 @@ export default function PlanView({
                     className="h-11 w-full font-sans"
                     onClick={() => onChooseDay(day)}
                   >
-                    Start Day {day}
+                    {activeExercises ? `Start Day ${day}` : `View Day ${day}`}
                     <ChevronRight />
                   </Button>
                   <Button

@@ -145,6 +145,7 @@ function saveClient({ response, online = true, pending = [] } = {}) {
     currentSessionComplete: false,
     currentSelection: { current: '5|A|1' },
     mutationSequence: { current: 0 },
+    foregroundSaveRevision: { current: null },
     personalRecordsFor: () => [],
     cacheWorkoutEntries: (entries) => cached.push(entries),
     refreshWorkoutData: async () => state.Entries,
@@ -163,7 +164,10 @@ function saveClient({ response, online = true, pending = [] } = {}) {
     ...f.load('lib/programme-client.ts'),
     targetLabel: f.load('lib/routine.ts').targetLabel,
     correctedExerciseName: f.load('lib/routine.ts').correctedExerciseName,
+    ...f.load('lib/session-progress.ts'),
     acknowledgeOutbox: f.load('lib/workout-outbox.ts').acknowledgeOutbox,
+    discardOutboxRevision: f.load('lib/workout-outbox.ts')
+      .discardOutboxRevision,
     retryableStatus: f.load('lib/workout-outbox.ts').retryableStatus,
   };
   for (const name of [
@@ -243,7 +247,8 @@ test('actual save handler sends the original draft base and a 409 preserves inpu
     assert.equal(h.sent[0].payload.set1Weight, 50);
     assert.equal(h.sent[0].payload.set1Rir, 0);
     assert.equal(h.clears, 0);
-    assert.equal(h.enqueues, 0);
+    assert.equal(h.enqueues, 1);
+    assert.equal(readOutbox('workout', h.storage).length, 0);
     assert.equal(h.state.ActiveIndex, 0);
     assert.equal(h.state.Saving, false);
     assert.equal(h.state.LastSave, null);
@@ -418,6 +423,41 @@ test('a successful explicitly reviewed save acknowledges an older blocked queue 
     assert.equal(h.state.LastSave.before.set1Weight, 70);
     assert.equal(h.state.Saving, false);
     assert.match(h.state.Notice, /saved to Liftline/);
+  } finally {
+    h.close();
+  }
+});
+
+test('closing before the server responds leaves a replayable save and no optimistic completion in the confirmed cache', async () => {
+  let finishRequest;
+  const held = new Promise((resolve) => {
+    finishRequest = resolve;
+  });
+  const h = saveClient({ response: () => held });
+  try {
+    const save = h.save();
+    assert.equal(h.sent.length, 1);
+    const pending = readOutbox('workout', h.storage);
+    assert.equal(pending.length, 1);
+    assert.equal(
+      JSON.stringify(pending[0].payload),
+      JSON.stringify(h.sent[0].payload),
+    );
+    assert.equal(pending[0].record.offlinePending, true);
+    assert.equal(h.cached.length, 0);
+    assert.equal(h.clears, 0);
+    finishRequest(
+      Response.json({
+        entry: {
+          ...serverEntry,
+          ...h.sent[0].payload,
+          updatedAt: h.sent[0].payload.clientUpdatedAt,
+        },
+      }),
+    );
+    await save;
+    assert.equal(readOutbox('workout', h.storage).length, 0);
+    assert.equal(h.cached.at(-1)[0].offlinePending, false);
   } finally {
     h.close();
   }

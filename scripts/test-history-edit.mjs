@@ -550,7 +550,7 @@ test('mobile decimal input reaches the historical PATCH and the submit button be
   }
 });
 
-test('invalid input and a blocked correction keep edits and show feedback beside Save, outside the scroll area', async () => {
+test('invalid input and a blocked correction keep edits and show feedback beside Save, outside the scrolling fields', async () => {
   const f = routeFixture();
   try {
     const entry = seed(f);
@@ -582,8 +582,9 @@ test('invalid input and a blocked correction keep edits and show feedback beside
     };
     assert.match(footerError().props.children, /valid number/);
     const scrollBody = nodes.find((node) =>
-      node.props.className?.includes('overflow-y-auto'),
+      node.props.className?.split(' ').includes('overflow-y-auto'),
     );
+    assert.ok(scrollBody);
     assert.ok(
       !elements(scrollBody).some(
         (node) => node.props.id === 'history-edit-error',

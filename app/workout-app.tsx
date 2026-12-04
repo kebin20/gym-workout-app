@@ -133,6 +133,7 @@ import {
 import {
   acknowledgeOutbox,
   blockOutbox,
+  discardOutboxRevision,
   enqueueOutbox,
   migrateWorkoutOutbox,
   readOutbox,
@@ -268,14 +269,19 @@ function readCachedWorkoutEntries(): {
       syncedAt?: string;
       programmeId?: string;
     };
-    return Array.isArray(parsed.entries)
-      ? {
-          entries: normaliseWorkoutEntries(parsed.entries),
-          programmeId: parsed.programmeId ?? 'initial',
-          syncedAt:
-            typeof parsed.syncedAt === 'string' ? parsed.syncedAt : null,
-        }
-      : null;
+    if (!Array.isArray(parsed.entries)) return null;
+    // Older releases could cache an unconfirmed completion. Recover pending
+    // rows independently from the durable outbox and request a full snapshot.
+    const entries = parsed.entries.filter((entry) => !entry.offlinePending);
+    return {
+      entries: normaliseWorkoutEntries(entries),
+      programmeId: parsed.programmeId ?? 'initial',
+      syncedAt:
+        entries.length === parsed.entries.length &&
+        typeof parsed.syncedAt === 'string'
+          ? parsed.syncedAt
+          : null,
+    };
   } catch {
     return null;
   }
@@ -286,6 +292,9 @@ function cacheWorkoutEntries(
   syncedAt: string | undefined,
   programmeId: string,
 ) {
+  // UI state may contain an optimistic replacement over a server row. Leave
+  // the last confirmed snapshot intact until a server read can replace it.
+  if (entries.some((entry) => entry.offlinePending)) return;
   try {
     // A cursor belongs to the complete snapshot that came with it, not the
     // shared storage slot. Another tab may have advanced that slot while this
@@ -822,7 +831,7 @@ function startupSessionForWeek(
 ) {
   const completedEntries = entries.filter((entry) => entry.completed);
   const phase = phaseForWeek(scheduledWeek);
-  const latestWeek = completedEntries.reduce(
+  const latestWeek = [...completedEntries, ...sessionExercises].reduce(
     (latest, entry) =>
       phaseForWeek(entry.week) === phase
         ? Math.max(latest, entry.week)
@@ -834,16 +843,13 @@ function startupSessionForWeek(
       const required = planForSession(sessionExercises, week, day).filter(
         (item) => !item.skipped,
       );
-      return (
-        required.length > 0 &&
-        required.every((item) =>
-          completedEntries.some(
-            (entry) =>
-              entry.week === week &&
-              entry.day === day &&
-              entry.exerciseOrder === item.order,
-          ),
-        )
+      return required.every((item) =>
+        completedEntries.some(
+          (entry) =>
+            entry.week === week &&
+            entry.day === day &&
+            entry.exerciseOrder === item.order,
+        ),
       );
     }),
   );
@@ -1093,6 +1099,7 @@ export function WorkoutApp() {
   const startupWeekApplied = useRef(false);
   const refreshSequence = useRef(0);
   const mutationSequence = useRef(0);
+  const foregroundSaveRevision = useRef<string | null>(null);
   const initialRefreshPending = useRef(true);
   const latestLifecycle = useRef({
     blocked: false,
@@ -1214,6 +1221,23 @@ export function WorkoutApp() {
       ) as Record<TrainingDay, ReturnType<typeof sessionProgress>>,
     [activeWeek, entryIndex, sessionExercises],
   );
+  const nextSessionDay =
+    days
+      .slice(days.indexOf(activeDay) + 1)
+      .find((day) => dayProgress[day].total > 0) ??
+    days.find(
+      (day) =>
+        day !== activeDay &&
+        dayProgress[day].total > 0 &&
+        !dayProgress[day].complete,
+    );
+  const daySkipped = dayProgress[activeDay].total === 0;
+  const dayStatusLabel = (day: TrainingDay) => {
+    const { count, total } = dayProgress[day];
+    return total === 0
+      ? `Day ${day}, skipped`
+      : `Day ${day}, ${count} of ${total} exercises complete`;
+  };
   const previousEntry = exercise
     ? entryIndex.completedByExercise
         .get(`${activePhase}|${activeDay}|${exercise.order}`)
@@ -1349,7 +1373,7 @@ export function WorkoutApp() {
         setSchedule(data.schedule);
         cacheSchedule(data.schedule);
       }
-      cacheWorkoutEntries(freshEntries, data.cursor, nextProgrammeId);
+      cacheWorkoutEntries(serverEntries, data.cursor, nextProgrammeId);
       cacheSessionExercises(freshSessionExercises);
       setRefreshIssue('');
       setLastRefreshedAt(Date.now());
@@ -1367,7 +1391,8 @@ export function WorkoutApp() {
         }
 
         for (const item of queue) {
-          if (item.blocked) continue;
+          if (item.blocked || item.revision === foregroundSaveRevision.current)
+            continue;
           try {
             const response = await fetch('/api/workouts', {
               method: 'POST',
@@ -1797,6 +1822,9 @@ export function WorkoutApp() {
     (week) => week.storageWeek === activeWeek,
   )!;
   const sessionsDone = currentSummary.sessions;
+  const sessionsLeft = days.filter(
+    (day) => dayProgress[day].total > 0 && !dayProgress[day].complete,
+  ).length;
   const weeklyPercent = Math.round((sessionsDone / 3) * 100);
   const totalVolume = weeklySummaries.reduce(
     (sum, week) => sum + week.volume,
@@ -1908,11 +1936,8 @@ export function WorkoutApp() {
   }
 
   function advanceToNextSession() {
-    const dayIndex = days.indexOf(activeDay);
-    const nextDay = days[dayIndex + 1];
-
-    if (nextDay) {
-      setActiveDay(nextDay);
+    if (nextSessionDay) {
+      setActiveDay(nextSessionDay);
     } else {
       const nextWeek = nextTrainingWeek(activeWeek);
       if (nextWeek === null) {
@@ -1922,7 +1947,9 @@ export function WorkoutApp() {
         return;
       }
       setActiveWeek(nextWeek);
-      setActiveDay('A');
+      setActiveDay(
+        firstIncompleteDayForWeek(entries, sessionExercises, nextWeek),
+      );
     }
 
     setActiveIndex(0);
@@ -1996,53 +2023,43 @@ export function WorkoutApp() {
       clientUpdatedAt: now,
     };
     const localEntry = optimisticEntry(payload, exercise);
-    const previousPending = readPendingWorkouts().filter(
-      (item) => item.key === programmeOutboxKey(payload, programmeId),
-    );
+    const queuedSave: PendingWorkout = {
+      key: programmeOutboxKey(payload, programmeId),
+      revision: crypto.randomUUID(),
+      payload,
+      record: localEntry,
+    };
+    foregroundSaveRevision.current = queuedSave.revision;
+    let staged = false;
+    try {
+      staged = enqueueOutbox('workout', queuedSave, window.localStorage);
+    } catch {
+      // Some browsers also block access to localStorage itself.
+    }
+    if (staged) refreshPendingWorkouts();
+    if (!staged && !navigator.onLine) {
+      setError(
+        'Device storage is unavailable. Your inputs have not been logged. Keep this page open and reconnect before saving.',
+      );
+      foregroundSaveRevision.current = null;
+      setSaving(false);
+      return;
+    }
     const records = personalRecordsFor(localEntry, phaseEntries);
     const nextEntries = replaceWorkoutEntry(entries, localEntry);
-    setEntries(nextEntries);
-    cacheWorkoutEntries(nextEntries, undefined, programmeId);
-    const sessionComplete = dayExercises
-      .filter((item) => !item.skipped)
-      .every((item) =>
-        nextEntries.some(
-          (entry) =>
-            entry.completed &&
-            entry.week === activeWeek &&
-            entry.day === activeDay &&
-            entry.exerciseOrder === item.order,
-        ),
-      );
+    if (staged) setEntries(nextEntries);
+    const sessionComplete = sessionProgress(
+      dayExercises,
+      nextEntries.filter(
+        (entry) => entry.week === activeWeek && entry.day === activeDay,
+      ),
+    ).complete;
     const sessionJustCompleted = sessionComplete && !currentSessionComplete;
     if (sessionJustCompleted) setSessionCelebrationPending(true);
     if (records.length > 0) {
       setPersonalRecords(records);
       setPersonalRecordOpen(true);
     }
-
-    const queueForLater = () => {
-      const key = programmeOutboxKey(payload, programmeId);
-      if (
-        !enqueueOutbox(
-          'workout',
-          { key, revision: crypto.randomUUID(), payload, record: localEntry },
-          window.localStorage,
-        )
-      ) {
-        if ((payload.programmeId ?? 'initial') === programmeIdRef.current) {
-          setEntries(entries);
-          cacheWorkoutEntries(entries, undefined, programmeId);
-        }
-        setSessionCelebrationPending(false);
-        setPersonalRecordOpen(false);
-        return false;
-      }
-      refreshPendingWorkouts();
-      setIsOnline(navigator.onLine);
-      clearDraft();
-      return true;
-    };
 
     const advance = () => {
       if (currentSelection.current !== savedSelection) return;
@@ -2052,15 +2069,11 @@ export function WorkoutApp() {
         setActiveIndex((index) => index + 1);
     };
 
-    if (!navigator.onLine) {
-      if (!queueForLater()) {
-        setError(
-          'Device storage is unavailable. Your inputs have not been logged. Keep this page open and reconnect before saving.',
-        );
-        setSaving(false);
-        return;
-      }
+    if (!navigator.onLine && staged) {
+      setIsOnline(false);
+      clearDraft();
       setNotice(`${exercise.name} saved offline. It will sync automatically.`);
+      foregroundSaveRevision.current = null;
       setSaving(false);
       advance();
       return;
@@ -2079,6 +2092,16 @@ export function WorkoutApp() {
         error?: string;
       };
       if ((payload.programmeId ?? 'initial') !== programmeIdRef.current) {
+        if (response.ok && data.entry && staged)
+          acknowledgeOutbox('workout', queuedSave, window.localStorage);
+        else if (!response.ok && !retryableStatus(response.status) && staged)
+          blockOutbox(
+            'workout',
+            queuedSave,
+            data.error ?? 'This workout belongs to another programme.',
+            window.localStorage,
+          );
+        refreshPendingWorkouts();
         setError(
           'The programme changed while saving. Old drafts remain available in device recovery.',
         );
@@ -2086,6 +2109,10 @@ export function WorkoutApp() {
         return;
       }
       if (!response.ok && !retryableStatus(response.status)) {
+        if (staged) {
+          discardOutboxRevision('workout', queuedSave, window.localStorage);
+          refreshPendingWorkouts();
+        }
         // Roll back only this workout; a different queued save may have
         // completed while this request was in flight.
         setEntries((current) => {
@@ -2125,9 +2152,7 @@ export function WorkoutApp() {
         delete next[programmeOutboxKey(payload, programmeId)];
         return next;
       });
-      previousPending.forEach((item) =>
-        acknowledgeOutbox('workout', item, window.localStorage),
-      );
+      if (staged) acknowledgeOutbox('workout', queuedSave, window.localStorage);
       refreshPendingWorkouts();
       setEntries((current) => {
         const refreshed = replaceWorkoutEntry(current, saved);
@@ -2143,12 +2168,16 @@ export function WorkoutApp() {
       }, 3500);
       advance();
     } catch (saveError) {
-      if (!queueForLater()) {
+      if (!staged) {
+        setSessionCelebrationPending(false);
+        setPersonalRecordOpen(false);
         setError(
           'Unable to save online or keep an offline queue on this device. Your inputs remain here; keep this page open and try saving again.',
         );
         return;
       }
+      setIsOnline(navigator.onLine);
+      clearDraft();
       setNotice(
         `${exercise.name} is safe on this device and will retry automatically.`,
       );
@@ -2160,6 +2189,7 @@ export function WorkoutApp() {
         );
       advance();
     } finally {
+      foregroundSaveRevision.current = null;
       setSaving(false);
     }
   }
@@ -2525,6 +2555,7 @@ export function WorkoutApp() {
 
   async function saveProgram() {
     setProgramSaving(true);
+    mutationSequence.current++;
     setError('');
     try {
       const response = await fetch('/api/workouts/program', {
@@ -2558,7 +2589,9 @@ export function WorkoutApp() {
       setActiveIndex(0);
       setProgramOpen(false);
       setNotice(
-        `Phase ${activePhase} · Week ${activeDisplayWeek} · Day ${activeDay} updated.`,
+        saved.length > 0 && saved.every((item) => item.skipped)
+          ? `Day ${activeDay} skipped for Week ${activeDisplayWeek}.`
+          : `Phase ${activePhase} · Week ${activeDisplayWeek} · Day ${activeDay} updated.`,
       );
     } catch (programError) {
       setError(
@@ -2919,13 +2952,16 @@ export function WorkoutApp() {
                       type="button"
                       variant={day === activeDay ? 'default' : 'outline'}
                       onClick={() => chooseDay(day)}
-                      aria-label={`Day ${day}, ${dayProgress[day].count} of ${dayProgress[day].total} exercises complete`}
+                      aria-label={dayStatusLabel(day)}
+                      aria-current={activeDay === day ? 'step' : undefined}
                     >
                       Day {day}{' '}
                       <span className="text-xs">
-                        {dayProgress[day].complete
-                          ? '✓'
-                          : `${dayProgress[day].count}/${dayProgress[day].total}`}
+                        {dayProgress[day].total === 0
+                          ? 'Skipped'
+                          : dayProgress[day].complete
+                            ? '✓'
+                            : `${dayProgress[day].count}/${dayProgress[day].total}`}
                       </span>
                     </Button>
                   ))}
@@ -2986,7 +3022,7 @@ export function WorkoutApp() {
                   </div>
 
                   <div className="beta-training-spotlight">
-                    <div className="beta-training-spotlight-copy">
+                    <div className="beta-training-spotlight-copy [overflow-wrap:anywhere]">
                       <p className="beta-eyebrow">Move well today</p>
                       <h2 className="font-sans text-base font-bold tracking-tight sm:text-lg">
                         {exercise.name}
@@ -3060,7 +3096,9 @@ export function WorkoutApp() {
                       <CardDescription className="font-sans text-primary-foreground/90">
                         {sessionsDone === 3
                           ? 'Week complete—excellent consistency.'
-                          : `${3 - sessionsDone} session${3 - sessionsDone === 1 ? '' : 's'} left this week.`}
+                          : sessionsLeft === 0
+                            ? 'No sessions left this week.'
+                            : `${sessionsLeft} session${sessionsLeft === 1 ? '' : 's'} left this week.`}
                       </CardDescription>
                       <CardAction className="rounded-xl bg-black/15 px-3 py-2 text-right backdrop-blur-sm">
                         <p className="font-sans text-xl font-bold text-primary-foreground">
@@ -3086,7 +3124,7 @@ export function WorkoutApp() {
                               key={day}
                               type="button"
                               onClick={() => chooseDay(day)}
-                              aria-label={`Day ${day}, ${count} of ${total} exercises complete`}
+                              aria-label={dayStatusLabel(day)}
                               aria-current={
                                 activeDay === day ? 'step' : undefined
                               }
@@ -3094,13 +3132,15 @@ export function WorkoutApp() {
                             >
                               Day {day}
                               <span className="float-right">
-                                {complete
-                                  ? '✓'
-                                  : count > 0
-                                    ? `${count}/${total}`
-                                    : activeDay === day
-                                      ? '→'
-                                      : '·'}
+                                {total === 0
+                                  ? '−'
+                                  : complete
+                                    ? '✓'
+                                    : count > 0
+                                      ? `${count}/${total}`
+                                      : activeDay === day
+                                        ? '→'
+                                        : '·'}
                               </span>
                             </button>
                           );
@@ -3113,11 +3153,13 @@ export function WorkoutApp() {
               <div className="beta-exercise-heading flex flex-col items-stretch justify-between gap-3 sm:flex-row sm:items-start">
                 <div className="min-w-0 flex-1">
                   <p className="font-sans text-xs font-semibold uppercase tracking-[0.12em] text-muted-foreground">
-                    Day {activeDay} · Exercise {activeIndex + 1} of{' '}
-                    {dayExercises.length}
+                    Day {activeDay}
+                    {daySkipped
+                      ? ''
+                      : ` · Exercise ${activeIndex + 1} of ${dayExercises.length}`}
                   </p>
                   <h2 className="mt-1 break-words font-sans text-xl font-bold [overflow-wrap:anywhere]">
-                    {exercise.name}
+                    {daySkipped ? `Day ${activeDay} skipped` : exercise.name}
                   </h2>
                 </div>
                 <div className="flex shrink-0 flex-nowrap justify-end gap-2">
@@ -3135,7 +3177,7 @@ export function WorkoutApp() {
                     variant="outline"
                     size="icon"
                     aria-label="Previous exercise"
-                    disabled={dayExercises.length <= 1}
+                    disabled={daySkipped || dayExercises.length <= 1}
                     onClick={() =>
                       setActiveIndex((index) =>
                         dayExercises.length > 0
@@ -3151,7 +3193,7 @@ export function WorkoutApp() {
                     variant="outline"
                     size="icon"
                     aria-label="Next exercise"
-                    disabled={dayExercises.length <= 1}
+                    disabled={daySkipped || dayExercises.length <= 1}
                     onClick={() =>
                       setActiveIndex((index) =>
                         dayExercises.length > 0
@@ -3401,7 +3443,8 @@ export function WorkoutApp() {
                           key={`${activeWeek}|${activeDay}|${exercise.order}|${suggestedRestSeconds}`}
                           ref={restTimerRef}
                           exerciseName={exercise.name}
-                          contextKey={`main:${activeWeek}:${activeDay}:${exercise.order}:${exercise.name}`}
+                          contextKey={`main:${activeWeek}:${activeDay}:${exercise.order}:${exercise.name}${daySkipped ? ':skipped' : ''}`}
+                          hidden={daySkipped}
                           restLabel={exercise.rest}
                           suggestedSeconds={suggestedRestSeconds}
                           notificationIconHref={notificationIconHref}
@@ -3658,24 +3701,37 @@ export function WorkoutApp() {
                                   <Minus className="size-5" />
                                 </span>
                                 <h3 className="mt-3 font-sans text-lg font-semibold">
-                                  Skipped for Week {activeDisplayWeek}
+                                  {daySkipped
+                                    ? `Day ${activeDay} skipped for Week ${activeDisplayWeek}`
+                                    : `Skipped for Week ${activeDisplayWeek}`}
                                 </h3>
                                 <p className="mt-1 font-sans text-sm leading-relaxed text-muted-foreground">
-                                  This exercise does not count against Day{' '}
-                                  {activeDay} completion. You can bring it back
-                                  from Edit session.
+                                  {daySkipped
+                                    ? 'Use Edit session to restore exercises for this day.'
+                                    : 'Use Edit session to restore this exercise.'}
                                 </p>
                                 <Button
                                   className="mt-4"
                                   variant="outline"
-                                  onClick={() =>
-                                    setActiveIndex((index) =>
-                                      Math.min(
-                                        dayExercises.length - 1,
-                                        index + 1,
-                                      ),
-                                    )
-                                  }
+                                  onClick={() => {
+                                    const next = dayExercises.findIndex(
+                                      (item, index) =>
+                                        index > activeIndex && !item.skipped,
+                                    );
+                                    if (daySkipped || currentSessionComplete)
+                                      advanceToNextSession();
+                                    else if (next >= 0) setActiveIndex(next);
+                                    else
+                                      setActiveIndex(
+                                        resumeDraftIndex(
+                                          dayExercises,
+                                          activeWeek,
+                                          activeDay,
+                                          entries,
+                                          programmeId,
+                                        ),
+                                      );
+                                  }}
                                 >
                                   Continue <ChevronRight />
                                 </Button>
@@ -3905,7 +3961,9 @@ export function WorkoutApp() {
                               Day {day}
                             </span>
                             <span className="block font-sans text-sm text-muted-foreground">
-                              {count} of {total} exercises
+                              {total === 0
+                                ? 'Skipped'
+                                : `${count} of ${total} exercises`}
                             </span>
                           </span>
                           {complete ? (
@@ -4199,7 +4257,7 @@ export function WorkoutApp() {
             activePhase={activePhase}
             activeDisplayWeek={activeDisplayWeek}
             activeWeek={activeWeek}
-            phaseTwoUnlocked={phaseTwoUnlocked}
+            nextDay={nextSessionDay}
             currentSessionEntries={currentSessionEntries}
             currentSessionSets={currentSessionSets}
             currentSessionVolume={currentSessionVolume}

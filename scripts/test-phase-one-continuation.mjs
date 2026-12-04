@@ -43,6 +43,9 @@ function client(f) {
     entryVolume: (entry) => (entry.set1Weight ?? 0) * (entry.set1Reps ?? 0),
     activeWeek: 12,
     activeDay: 'C',
+    nextSessionDay: undefined,
+    entries: [],
+    sessionExercises: [],
     setActiveWeek: (week) => {
       state.week = week;
     },
@@ -367,6 +370,81 @@ test('resume prefers a matching draft then the first unfinished non-skipped exer
     c.ctx.latestDraftKey = () =>
       c.ctx.workoutDraftKey(25, 'A', plan[3], 'initial');
     assert.equal(c.resumeDraftIndex(plan, 25, 'A', rows), 3);
+  } finally {
+    f.close();
+  }
+});
+
+test('a fully skipped day resolves the week without earning a completed session', () => {
+  const f = routeFixture();
+  try {
+    const c = client(f);
+    const { defaultSessionPlan } = f.load('lib/session-plan.ts');
+    const week = 1;
+    const skipped = defaultSessionPlan(week, 'B').map((item) => ({
+      ...item,
+      skipped: true,
+    }));
+    const completed = ['A', 'C'].flatMap((day) =>
+      defaultSessionPlan(week, day).map((item) => ({
+        ...item,
+        exercise: item.name,
+        completed: true,
+      })),
+    );
+    assert.equal(c.startupSessionForWeek(completed, [], week).day, 'B');
+    assert.equal(c.startupSessionForWeek(completed, skipped, week).week, 2);
+    assert.equal(
+      c.weeklySummariesForPhase(completed, skipped, 1)[0].sessions,
+      2,
+    );
+    c.ctx.activeWeek = 1;
+    c.ctx.activeDay = 'A';
+    c.ctx.nextSessionDay = 'C';
+    c.advanceToNextSession();
+    assert.equal(c.state.day, 'C');
+  } finally {
+    f.close();
+  }
+});
+
+test('the Progress record total compares only earlier weeks of the same exercise identity', () => {
+  const f = routeFixture();
+  try {
+    const { personalRecordsFor, totalPersonalRecords } = f.load(
+      'lib/workout-metrics.ts',
+    );
+    const row = (
+      week,
+      exercise,
+      set1Weight,
+      set1Reps = 8,
+      completed = true,
+    ) => ({
+      week,
+      day: 'A',
+      exerciseOrder: 1,
+      exercise,
+      set1Weight,
+      set1Reps,
+      completed,
+    });
+    const entries = [
+      row(25, 'Squat', 70),
+      row(12, 'Squat', 50),
+      row(13, 'Squat', 150),
+      row(25, ' squat ', 60),
+      row(26, 'Squat', 65),
+      row(26, 'Belt Squat', 100),
+      row(27, 'Belt Squat', 120),
+      row(24, 'Squat', 155),
+      row(28, 'Squat', 200, 9, false),
+    ];
+    const reference = entries
+      .filter((row) => row.completed)
+      .reduce((n, row) => n + personalRecordsFor(row, entries).length, 0);
+    assert.equal(reference, 12);
+    assert.equal(totalPersonalRecords(entries), reference);
   } finally {
     f.close();
   }

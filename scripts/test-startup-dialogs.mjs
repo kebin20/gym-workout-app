@@ -179,8 +179,9 @@ test('lazy recap keeps every set and continuation label without sorting the call
       previousSessionVolume: 1000,
     };
     for (const [extra, label] of [
-      [{}, 'Continue to Day B'],
-      [{ activeDay: 'B' }, 'Continue to Day C'],
+      [{ nextDay: 'B' }, 'Continue to Day B'],
+      [{ nextDay: 'C' }, 'Continue to Day C'],
+      [{ activeDay: 'B', nextDay: 'C' }, 'Continue to Day C'],
       [
         { activeDay: 'C', activeWeek: 12, phaseTwoUnlocked: true },
         'Continue to next week',
@@ -202,7 +203,7 @@ test('lazy recap keeps every set and continuation label without sorting the call
         .props.onClick();
       tree.props.onOpenChange(false);
     }
-    assert.equal(closed, 12);
+    assert.equal(closed, 14);
   } finally {
     fixture.close();
   }

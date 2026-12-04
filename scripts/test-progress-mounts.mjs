@@ -338,3 +338,67 @@ test('Progress SSR keeps every day header, export and carousel navigation but on
     f.close();
   }
 });
+
+test('Progress history separates different exercises that used the same session slot', () => {
+  const f = routeFixture();
+  try {
+    const Progress = f.load('app/progress-view.tsx').default;
+    const activeRoutine = f.load('lib/routine.ts').routineForWeek(1);
+    const entry = (week, exerciseOrder, exercise) => ({
+      week,
+      day: 'A',
+      exerciseOrder,
+      exercise,
+      completed: true,
+      set1Weight: 20,
+      set1Reps: 10,
+      target: '3 × 10',
+    });
+    const phaseEntries = [
+      entry(1, 100, 'Cable Curl'),
+      entry(2, 100, 'Dumbbell Row'),
+      entry(3, 100, ' cable  curl '),
+      entry(1, 1, activeRoutine[0].name),
+      entry(2, 1, 'Belt Squat'),
+    ];
+    const html = renderToStaticMarkup(
+      createElement(Progress, {
+        activeWeek: 3,
+        activePhase: 1,
+        activeRoutine,
+        phaseEntries,
+        allEntries: phaseEntries,
+        entryIndex: { completedByPhaseDay: new Map([['1|A', phaseEntries]]) },
+        weeklySummaries: [],
+        totalRows: 5,
+        totalVolume: 0,
+        totalSessions: 0,
+        totalRecords: 0,
+      }),
+    );
+    const cards =
+      html.match(
+        /<article\b[^>]*class="workout-history-card[\s\S]*?<\/article>/g,
+      ) ?? [];
+    assert.equal(
+      cards.filter((card) =>
+        /aria-label="[^"]*cable\s+curl\s+history"/i.test(card),
+      ).length,
+      1,
+    );
+    assert.match(
+      cards.find((card) => /dumbbell row history/i.test(card)),
+      /1 saved session/,
+    );
+    assert.match(
+      cards.find((card) => /cable\s+curl\s+history/i.test(card)),
+      /2 saved sessions/,
+    );
+    assert.match(
+      cards.find((card) => /belt squat history/i.test(card)),
+      /1 saved session/,
+    );
+  } finally {
+    f.close();
+  }
+});

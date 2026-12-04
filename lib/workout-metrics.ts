@@ -31,50 +31,67 @@ export function workoutMetrics(entry: WorkoutEntry) {
   };
 }
 
+type Metrics = ReturnType<typeof workoutMetrics>;
+
+const recordMetrics = [
+  ['maxWeight', 'Heaviest weight'],
+  ['maxReps', 'Most reps'],
+  ['volume', 'Exercise volume'],
+  ['estimatedMax', 'Estimated strength'],
+] as const;
+
+function compareRecords(current: Metrics, best: Metrics | undefined) {
+  return best && current.sets > 0
+    ? recordMetrics.filter(([metric]) => current[metric] > best[metric])
+    : [];
+}
+
+function updateBests(best: Metrics | undefined, current: Metrics): Metrics {
+  if (!best) return { ...current };
+  for (const [metric] of recordMetrics) {
+    best[metric] = Math.max(best[metric], current[metric]);
+  }
+  return best;
+}
+
 export function personalRecordsFor(
   entry: WorkoutEntry,
   history: WorkoutEntry[],
 ) {
-  const current = workoutMetrics(entry);
-  const previous = history
-    .filter(
-      (candidate) =>
-        candidate.completed &&
-        exerciseIdentity(candidate) === exerciseIdentity(entry) &&
-        candidate.week < entry.week,
+  const identity = exerciseIdentity(entry);
+  let best: Metrics | undefined;
+  for (const candidate of history) {
+    if (
+      candidate.completed &&
+      candidate.week < entry.week &&
+      exerciseIdentity(candidate) === identity
     )
-    .map(workoutMetrics);
-  if (previous.length === 0 || current.sets === 0) return [];
-
-  const records: string[] = [];
-  if (
-    current.maxWeight > Math.max(...previous.map((metric) => metric.maxWeight))
-  )
-    records.push('Heaviest weight');
-  if (current.maxReps > Math.max(...previous.map((metric) => metric.maxReps)))
-    records.push('Most reps');
-  if (current.volume > Math.max(...previous.map((metric) => metric.volume)))
-    records.push('Exercise volume');
-  if (
-    current.estimatedMax >
-    Math.max(...previous.map((metric) => metric.estimatedMax))
-  )
-    records.push('Estimated strength');
-  return records;
+      best = updateBests(best, workoutMetrics(candidate));
+  }
+  return compareRecords(workoutMetrics(entry), best).map(([, label]) => label);
 }
 
 export function totalPersonalRecords(entries: WorkoutEntry[]) {
-  const sorted = [...entries]
+  const sorted = entries
     .filter((entry) => entry.completed)
-    .sort(
-      (left, right) =>
-        left.week - right.week ||
-        Date.parse(left.completedAt ?? '') -
-          Date.parse(right.completedAt ?? ''),
-    );
-  return sorted.reduce(
-    (count, entry, index) =>
-      count + personalRecordsFor(entry, sorted.slice(0, index)).length,
-    0,
-  );
+    .sort((left, right) => left.week - right.week);
+  const previous = new Map<string, Metrics>();
+  const currentWeek = new Map<string, Metrics>();
+  let week: number | undefined;
+  let count = 0;
+
+  for (const entry of sorted) {
+    if (entry.week !== week) {
+      // An entry can only set a record against strictly earlier weeks.
+      for (const [identity, metrics] of currentWeek)
+        previous.set(identity, updateBests(previous.get(identity), metrics));
+      currentWeek.clear();
+      week = entry.week;
+    }
+    const identity = exerciseIdentity(entry);
+    const metrics = workoutMetrics(entry);
+    count += compareRecords(metrics, previous.get(identity)).length;
+    currentWeek.set(identity, updateBests(currentWeek.get(identity), metrics));
+  }
+  return count;
 }

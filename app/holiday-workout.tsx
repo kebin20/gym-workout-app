@@ -57,6 +57,7 @@ import {
   acknowledgeOutbox,
   blockOutbox,
   confirmOutboxResponse,
+  discardOutboxRevision,
   enqueueOutbox,
   overlayOutbox,
   readOutbox,
@@ -110,7 +111,16 @@ function readHolidayCache(): {
 } {
   try {
     const value = JSON.parse(localStorage.getItem(holidayCacheKey) ?? 'null');
-    if (value && Array.isArray(value.entries)) return value;
+    if (value && Array.isArray(value.entries)) {
+      const entries = (value.entries as HolidayWorkoutEntry[]).filter(
+        (entry) => !entry.offlinePending,
+      );
+      return {
+        ...value,
+        entries,
+        cursor: entries.length === value.entries.length ? value.cursor : null,
+      };
+    }
   } catch {
     /* Optional device cache. */
   }
@@ -352,6 +362,7 @@ export default function HolidayWorkout({
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [visibleSessions, setVisibleSessions] = useState(4);
   const changeSequence = useRef(0);
+  const foregroundSaveRevision = useRef<string | null>(null);
   const sessionRef = useRef(sessionId);
   sessionRef.current = sessionId;
   const selectionRef = useRef('');
@@ -401,7 +412,7 @@ export default function HolidayWorkout({
     const continuation =
       data.nextPage === undefined ? currentCache.nextPage : data.nextPage;
     cacheHoliday(
-      fresh,
+      [...indexed.values()],
       before ? currentCache.cursor : (data.cursor ?? currentCache.cursor),
       continuation,
     );
@@ -413,7 +424,8 @@ export default function HolidayWorkout({
       singleFlight('holiday-outbox', async () => {
         if (!navigator.onLine) return;
         for (const item of pendingHoliday()) {
-          if (item.blocked) continue;
+          if (item.blocked || item.revision === foregroundSaveRevision.current)
+            continue;
           try {
             const response = await fetch('/api/holiday-workouts', {
               method: 'POST',
@@ -711,19 +723,43 @@ export default function HolidayWorkout({
       completedAt: now,
       clientUpdatedAt: now,
     };
-    const previousPending = pendingHoliday().filter(
-      (item) => item.key === holidayKey(payload),
-    );
+    const queuedSave: OutboxItem<HolidayWorkoutEntry> = {
+      key: holidayKey(payload),
+      revision: crypto.randomUUID(),
+      payload,
+      record: {
+        ...payload,
+        updatedAt: now,
+        offlinePending: true,
+        syncStatus: 'pending',
+      },
+    };
+    foregroundSaveRevision.current = queuedSave.revision;
+    let staged = false;
+    try {
+      staged = enqueueOutbox('holiday', queuedSave, localStorage);
+    } catch {
+      // Keep the draft until the online request is confirmed.
+    }
+    if (staged) setPendingCount(pendingHoliday().length);
     const remember = (saved: HolidayWorkoutEntry) => {
-      setEntries((current) => {
-        const next = [
-          saved,
-          ...current.filter((entry) => holidayKey(entry) !== holidayKey(saved)),
-        ];
+      setEntries((current) => [
+        saved,
+        ...current.filter((entry) => holidayKey(entry) !== holidayKey(saved)),
+      ]);
+      if (!saved.offlinePending) {
         const cache = readHolidayCache();
-        cacheHoliday(next, cache.cursor, cache.nextPage);
-        return next;
-      });
+        cacheHoliday(
+          [
+            saved,
+            ...cache.entries.filter(
+              (entry) => holidayKey(entry) !== holidayKey(saved),
+            ),
+          ],
+          cache.cursor,
+          cache.nextPage,
+        );
+      }
     };
     const advance = () => {
       if (selectionRef.current !== `${sessionId}|${exerciseIndex}`) return;
@@ -731,43 +767,24 @@ export default function HolidayWorkout({
         setCompleteOpen(true);
       else setExerciseIndex((index) => (index + 1) % plan.length);
     };
-    const queue = () => {
-      const record: HolidayWorkoutEntry = {
-        ...payload,
-        updatedAt: now,
-        offlinePending: true,
-        syncStatus: 'pending',
-      };
-      if (
-        !enqueueOutbox(
-          'holiday',
-          {
-            key: holidayKey(record),
-            revision: crypto.randomUUID(),
-            payload,
-            record,
-          },
-          localStorage,
-        )
-      ) {
+    const keepPending = () => {
+      if (!staged) {
         setError(
           'Unable to save online or keep a device queue. Your draft remains here; keep this page open and try again.',
         );
-        return false;
+        return;
       }
-      remember(record);
-      setPendingCount(pendingHoliday().length);
+      remember(queuedSave.record);
       exerciseDraft.clear();
       setNotice(
         `${exercise.name} saved on this device. It will retry when Liftline is open and connected.`,
       );
       advance();
-      return true;
     };
 
     try {
       if (!navigator.onLine) {
-        queue();
+        keepPending();
         return;
       }
       const response = await fetch('/api/holiday-workouts', {
@@ -782,25 +799,26 @@ export default function HolidayWorkout({
         error?: string;
       };
       if (!response.ok && !retryableStatus(response.status)) {
+        if (staged) discardOutboxRevision('holiday', queuedSave, localStorage);
+        setPendingCount(pendingHoliday().length);
         setError(data.error ?? 'Review this exercise before saving again.');
         return;
       }
       if (!response.ok || !data.entry)
         throw new Error(data.error ?? 'Unable to save this exercise.');
       const saved = { ...data.entry, completed: Boolean(data.entry.completed) };
-      previousPending.forEach((item) =>
-        acknowledgeOutbox('holiday', item, localStorage),
-      );
+      remember(saved);
+      if (staged) acknowledgeOutbox('holiday', queuedSave, localStorage);
       setPendingCount(pendingHoliday().length);
       exerciseDraft.clear();
-      remember(saved);
       advance();
       setNotice(
         `${exercise.name} saved${data.sheetSyncQueued ? ' · Holiday Log sync queued' : ''}.`,
       );
-    } catch (saveError) {
-      queue();
+    } catch {
+      keepPending();
     } finally {
+      foregroundSaveRevision.current = null;
       setSaving(false);
     }
   }

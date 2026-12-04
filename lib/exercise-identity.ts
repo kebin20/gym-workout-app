@@ -2,30 +2,31 @@ import { phaseForWeek } from './training-weeks';
 import { correctedExerciseName } from './routine';
 import type { WorkoutEntry } from './workout-types';
 
-export function exerciseIdentity(entry: WorkoutEntry) {
-  const name = correctedExerciseName(
+function normalizeExerciseName(name: string) {
+  return name.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function exerciseSlotIdentity(day: string, order: number, name: string) {
+  return `${day}|${order}|${normalizeExerciseName(name)}`;
+}
+
+function recordedExerciseName(entry: WorkoutEntry) {
+  return correctedExerciseName(
     entry.week,
     entry.day,
     entry.exerciseOrder,
     entry.exercise,
-  )
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, ' ');
-  return `${phaseForWeek(entry.week)}|${entry.day}|${entry.exerciseOrder}|${name}`;
+  );
+}
+
+export function exerciseIdentity(entry: WorkoutEntry) {
+  return `${phaseForWeek(entry.week)}|${exerciseSlotIdentity(entry.day, entry.exerciseOrder, recordedExerciseName(entry))}`;
 }
 
 export function exerciseNameMatches(entry: WorkoutEntry, name: string) {
   return (
-    correctedExerciseName(
-      entry.week,
-      entry.day,
-      entry.exerciseOrder,
-      entry.exercise,
-    )
-      .trim()
-      .toLowerCase()
-      .replace(/\s+/g, ' ') === name.trim().toLowerCase().replace(/\s+/g, ' ')
+    normalizeExerciseName(recordedExerciseName(entry)) ===
+    normalizeExerciseName(name)
   );
 }
 

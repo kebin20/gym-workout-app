@@ -114,7 +114,7 @@ export default function HistoryEditDialog({
           noValidate
           aria-busy={saving}
           aria-describedby={error ? 'history-edit-error' : undefined}
-          className="flex max-h-[calc(100dvh-2rem)] min-h-0 flex-col"
+          className="flex max-h-[calc(100dvh-2rem)] min-h-0 flex-col [@media(max-height:450px)]:block [@media(max-height:450px)]:overflow-y-auto"
           onSubmit={(event) => {
             event.preventDefault();
             // Safari can keep the numeric keyboard open when tapping a button.
@@ -130,7 +130,7 @@ export default function HistoryEditDialog({
               <Pencil className="size-4 shrink-0 text-primary" /> Edit saved
               exercise
             </DialogTitle>
-            <DialogDescription className="font-sans">
+            <DialogDescription className="font-sans [overflow-wrap:anywhere]">
               Phase {phaseForWeek(entry.week)} · Week{' '}
               {displayWeekNumber(entry.week)} · Day {entry.day}
               <br />
@@ -144,7 +144,7 @@ export default function HistoryEditDialog({
                 : 'Unavailable (not replaced with today)'}
             </p>
           </DialogHeader>
-          <div className="min-h-0 space-y-4 overflow-y-auto overscroll-contain px-5 py-3">
+          <div className="min-h-0 space-y-4 overflow-y-auto overscroll-contain px-5 py-3 [@media(max-height:450px)]:overflow-visible">
             <fieldset disabled={saving} className="min-w-0 space-y-3">
               <legend className="sr-only">Saved sets</legend>
               {historySetNumbers.slice(0, visibleSets).map((set, index) => (
