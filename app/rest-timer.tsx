@@ -282,6 +282,7 @@ const RestTimer = forwardRef<
     restLabel: string;
     suggestedSeconds: number;
     notificationIconHref: string;
+    hidden?: boolean;
   }
 >(function RestTimer(
   {
@@ -290,6 +291,7 @@ const RestTimer = forwardRef<
     restLabel,
     suggestedSeconds,
     notificationIconHref,
+    hidden = false,
   },
   ref,
 ) {
@@ -319,6 +321,7 @@ const RestTimer = forwardRef<
     const header = slot?.closest('header');
     const target = countdown.current;
     if (
+      hidden ||
       !running ||
       !slot ||
       !header ||
@@ -352,7 +355,7 @@ const RestTimer = forwardRef<
       resize?.disconnect();
       setHeaderSlot(null);
     };
-  }, [running]);
+  }, [hidden, running]);
 
   useEffect(() => {
     notificationIcon = notificationIconHref;
@@ -424,6 +427,7 @@ const RestTimer = forwardRef<
   return (
     <div
       ref={timerCard}
+      hidden={hidden}
       tabIndex={-1}
       className="mt-3 rounded-xl border border-primary/15 bg-background/90 p-3 shadow-sm shadow-slate-900/5"
     >

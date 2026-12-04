@@ -19,7 +19,6 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   Card,
-  CardAction,
   CardContent,
   CardDescription,
   CardHeader,
@@ -41,7 +40,11 @@ import {
 } from '@/lib/routine';
 import { workoutMetrics } from '@/lib/workout-metrics';
 import { formatWorkoutDate } from '@/lib/workout-date';
-import { exerciseNameMatches } from '@/lib/exercise-identity';
+import {
+  exerciseIdentity,
+  exerciseNameMatches,
+  exerciseSlotIdentity,
+} from '@/lib/exercise-identity';
 import { dayPresentation } from '@/lib/day-presentation';
 import type { WorkoutEntry } from '@/lib/workout-types';
 import DayReportButton from './day-report-button';
@@ -128,7 +131,7 @@ export function HistoryWeekDisclosure({
               >
                 Set {set.set}:{' '}
                 {set.weight == null
-                  ? `${set.reps} ${displayName === 'Plank' ? 'sec' : 'reps'}`
+                  ? `${set.reps} ${/\bsec(?:onds?)?\b/i.test(entry.target) || exerciseNameMatches(entry, 'Plank') ? 'sec' : 'reps'}`
                   : `${set.weight} kg × ${set.reps}`}
                 {entry[`set${set.set}Rir`] != null &&
                   ` · RIR ${entry[`set${set.set}Rir`]}`}
@@ -336,47 +339,47 @@ export default function ProgressView({
   const [insightsOpen, setInsightsOpen] = useState(false);
   const [progressExerciseKey, setProgressExerciseKey] = useState('');
   const optionKey = (item: RoutineExercise) =>
-    `${item.day}|${item.order}|${item.name}`;
-  const progressExerciseOptions = useMemo(() => {
-    const customByKey = new Map<string, RoutineExercise>();
-    phaseEntries
-      .filter(
-        (entry) =>
-          !activeRoutine.some(
-            (item) =>
-              item.day === entry.day &&
-              item.order === entry.exerciseOrder &&
-              exerciseNameMatches(entry, item.name),
-          ),
-      )
-      .forEach((entry) => {
-        const key = `${entry.day}|${entry.exerciseOrder}|${entry.exercise}`;
-        if (!customByKey.has(key))
-          customByKey.set(key, {
-            day: entry.day,
-            order: entry.exerciseOrder,
-            name: entry.exercise,
-            targetSets: entry.setCount ?? 3,
-            repRange: entry.target.split('×')[1]?.trim() ?? 'Logged sets',
-            rest: 'Custom',
-            muscles: 'Custom exercise',
-            alternative: 'None',
-          });
+    `${activePhase}|${exerciseSlotIdentity(item.day, item.order, item.name)}`;
+  const { historyByExercise, progressExerciseOptions } = useMemo(() => {
+    const historyByExercise = new Map<string, WorkoutEntry[]>();
+    for (const entry of phaseEntries) {
+      if (!entry.completed) continue;
+      const key = exerciseIdentity(entry);
+      const history = historyByExercise.get(key);
+      if (history) history.push(entry);
+      else historyByExercise.set(key, [entry]);
+    }
+    const progressExerciseOptions = [...activeRoutine];
+    const routineKeys = new Set(
+      activeRoutine.map(
+        (item) =>
+          `${activePhase}|${exerciseSlotIdentity(item.day, item.order, item.name)}`,
+      ),
+    );
+    for (const [key, records] of historyByExercise) {
+      records.sort((left, right) => right.week - left.week);
+      if (routineKeys.has(key)) continue;
+      const latest = records[0];
+      progressExerciseOptions.push({
+        day: latest.day,
+        order: latest.exerciseOrder,
+        name: latest.exercise,
+        targetSets: latest.setCount ?? 3,
+        repRange: latest.target.split('×')[1]?.trim() ?? 'Logged sets',
+        rest: 'Custom',
+        muscles: 'Custom exercise',
+        alternative: 'None',
       });
-    return [...activeRoutine, ...customByKey.values()];
-  }, [activeRoutine, phaseEntries]);
+    }
+    return { historyByExercise, progressExerciseOptions };
+  }, [activePhase, activeRoutine, phaseEntries]);
   const selectedProgressExercise =
     progressExerciseOptions.find(
       (item) => optionKey(item) === progressExerciseKey,
     ) ?? progressExerciseOptions[0]!;
   const selectedProgressData = [
-    ...(entryIndex.completedByExercise.get(
-      `${activePhase}|${selectedProgressExercise.day}|${selectedProgressExercise.order}`,
-    ) ?? []),
+    ...(historyByExercise.get(optionKey(selectedProgressExercise)) ?? []),
   ]
-    .filter((entry) =>
-      exerciseNameMatches(entry, selectedProgressExercise.name),
-    )
     .reverse()
     .map((entry) => ({
       week: displayWeekNumber(entry.week),
@@ -552,7 +555,7 @@ export default function ProgressView({
         </Card>
       </div>
       <Card className="mt-5 overflow-hidden">
-        <CardHeader className="border-b border-border/70">
+        <CardHeader className="flex flex-col gap-3 border-b border-border/70 sm:flex-row sm:justify-between">
           <div>
             <CardTitle className="flex items-center gap-2 font-sans">
               <TrendingUp className="size-5 text-primary" /> Exercise progress
@@ -562,26 +565,24 @@ export default function ProgressView({
               programme.
             </CardDescription>
           </div>
-          <CardAction>
-            <select
-              value={optionKey(selectedProgressExercise)}
-              onChange={(event) => setProgressExerciseKey(event.target.value)}
-              aria-label="Exercise progress selection"
-              className="h-11 max-w-[260px] rounded-lg border bg-card px-3 font-sans text-base font-medium outline-none focus:ring-3 focus:ring-ring/30"
-            >
-              {days.map((day) => (
-                <optgroup key={day} label={`Day ${day}`}>
-                  {progressExerciseOptions
-                    .filter((item) => item.day === day)
-                    .map((item) => (
-                      <option key={optionKey(item)} value={optionKey(item)}>
-                        {item.name}
-                      </option>
-                    ))}
-                </optgroup>
-              ))}
-            </select>
-          </CardAction>
+          <select
+            value={optionKey(selectedProgressExercise)}
+            onChange={(event) => setProgressExerciseKey(event.target.value)}
+            aria-label="Exercise progress selection"
+            className="h-11 w-full min-w-0 rounded-lg sm:w-64 sm:shrink-0 border bg-card px-3 font-sans text-base font-medium outline-none focus:ring-3 focus:ring-ring/30"
+          >
+            {days.map((day) => (
+              <optgroup key={day} label={`Day ${day}`}>
+                {progressExerciseOptions
+                  .filter((item) => item.day === day)
+                  .map((item) => (
+                    <option key={optionKey(item)} value={optionKey(item)}>
+                      {item.name}
+                    </option>
+                  ))}
+              </optgroup>
+            ))}
+          </select>
         </CardHeader>
         <CardContent className="pt-5">
           {selectedProgressData.length > 0 ? (
@@ -658,27 +659,9 @@ export default function ProgressView({
                   (sum, entry) => sum + entryVolume(entry),
                   0,
                 );
-                const customHistory = new Map<number, RoutineExercise>();
-                dayEntries
-                  .filter((entry) => entry.exerciseOrder >= 100)
-                  .forEach((entry) => {
-                    if (!customHistory.has(entry.exerciseOrder))
-                      customHistory.set(entry.exerciseOrder, {
-                        day,
-                        order: entry.exerciseOrder,
-                        name: entry.exercise,
-                        targetSets: entry.setCount ?? 3,
-                        repRange:
-                          entry.target.split('×')[1]?.trim() ?? 'Logged sets',
-                        rest: 'Custom',
-                        muscles: 'Custom exercise',
-                        alternative: 'None',
-                      });
-                  });
-                const dayExercises = [
-                  ...activeRoutine.filter((item) => item.day === day),
-                  ...customHistory.values(),
-                ];
+                const dayExercises = progressExerciseOptions.filter(
+                  (item) => item.day === day,
+                );
                 const dayColor = dayPresentation[day].badge;
 
                 return (
@@ -738,16 +721,14 @@ export default function ProgressView({
                       {visitedHistoryDays.has(day) && (
                         <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
                           {dayExercises.map((item) => {
+                            const identity = optionKey(item);
                             const exerciseEntries =
-                              entryIndex.completedByExercise.get(
-                                `${activePhase}|${day}|${item.order}`,
-                              ) ?? [];
-                            const displayName =
-                              exerciseEntries[0]?.exercise ?? item.name;
+                              historyByExercise.get(identity) ?? [];
+                            const displayName = item.name;
 
                             return (
                               <HistoryExerciseCard
-                                key={`${day}-${item.order}`}
+                                key={identity}
                                 order={item.order}
                                 displayName={displayName}
                                 description={`${targetLabel(item)} · ${item.muscles}`}

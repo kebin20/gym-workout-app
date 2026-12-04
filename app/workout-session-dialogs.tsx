@@ -90,6 +90,31 @@ export function ProgramEditorDialog({
           </DialogDescription>
         </DialogHeader>
         <div className="min-h-0 space-y-3 overflow-y-auto px-5 pb-3">
+          {programDraft.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3">
+              <p className="text-sm text-muted-foreground">
+                Skipping a day keeps any sets you already logged.
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={programSaving}
+                onClick={() =>
+                  setProgramDraft((current) => {
+                    const skipped = current.every((item) => item.skipped);
+                    return current.map((item) => ({
+                      ...item,
+                      skipped: !skipped,
+                    }));
+                  })
+                }
+              >
+                {programDraft.every((item) => item.skipped)
+                  ? 'Restore all exercises'
+                  : 'Skip this day'}
+              </Button>
+            </div>
+          )}
           {programDraft.map((item, index) => {
             const hasCompletedRecord = entries.some(
               (entry) =>
@@ -316,7 +341,7 @@ type SessionSummaryDialogProps = {
   activePhase: number;
   activeDisplayWeek: number;
   activeWeek: number;
-  phaseTwoUnlocked: boolean;
+  nextDay?: TrainingDay;
   currentSessionEntries: WorkoutEntry[];
   currentSessionSets: number;
   currentSessionVolume: number;
@@ -334,7 +359,7 @@ export function SessionSummaryDialog({
   activePhase,
   activeDisplayWeek,
   activeWeek,
-  phaseTwoUnlocked,
+  nextDay,
   currentSessionEntries,
   currentSessionSets,
   currentSessionVolume,
@@ -433,16 +458,14 @@ export function SessionSummaryDialog({
         <DialogFooter>
           <Button onClick={closeSessionSummary}>
             {sessionCelebrationPending
-              ? activeDay === 'A'
-                ? 'Continue to Day B'
-                : activeDay === 'B'
-                  ? 'Continue to Day C'
-                  : nextTrainingWeek(activeWeek) !== null
-                    ? 'Continue to next week'
-                    : 'Finish Phase 2'
+              ? nextDay
+                ? `Continue to Day ${nextDay}`
+                : nextTrainingWeek(activeWeek) !== null
+                  ? 'Continue to next week'
+                  : 'Finish Phase 2'
               : 'Done'}
             {sessionCelebrationPending &&
-              (activeDay !== 'C' || nextTrainingWeek(activeWeek) !== null) && (
+              (nextDay || nextTrainingWeek(activeWeek) !== null) && (
                 <ChevronRight data-icon="inline-end" />
               )}
           </Button>
