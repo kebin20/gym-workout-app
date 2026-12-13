@@ -239,3 +239,40 @@ export function singleFlight(
 
 export const retryableStatus = (status: number) =>
   status === 408 || status === 429 || status >= 500;
+
+// Copy first, then remove only the exact revisions reviewed. Earlier versions
+// of this same save must not reappear as new uploads on the next restart.
+export function setAsideBlocked(
+  kind: OutboxKind,
+  item: OutboxItem<unknown>,
+  storage: Storage,
+) {
+  const latest = readOutbox(kind, storage).find(
+    (entry) => entry.key === item.key,
+  );
+  if (!latest?.blocked || latest.revision !== item.revision)
+    throw Error('This save changed. Review it again.');
+  const records: Record<string, string> = {};
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i);
+    if (
+      !key?.startsWith(prefix + kind + '.' + encodeURIComponent(item.key) + '.')
+    )
+      continue;
+    const raw = storage.getItem(key);
+    if (!raw) continue;
+    const entry = JSON.parse(raw);
+    if (
+      entry.key === item.key &&
+      (entry.queuedAt ?? 0) <= (latest.queuedAt ?? 0)
+    )
+      records[key] = raw;
+  }
+  const backup = 'liftline.set-aside.v1.' + kind + '.' + item.revision;
+  const raw = JSON.stringify(records);
+  storage.setItem(backup, raw);
+  if (storage.getItem(backup) !== raw)
+    throw Error('Could not keep a recovery copy.');
+  for (const [key, value] of Object.entries(records))
+    if (storage.getItem(key) === value) storage.removeItem(key);
+}

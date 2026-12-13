@@ -26,6 +26,7 @@ type SheetImportItem = {
   key: string;
   status: 'new' | 'unchanged' | 'protected';
   source: WorkoutEntry;
+  revision: number | null;
   liftlineUpdatedAt: string | null;
   sheetCompletedAt: string | null;
 };
@@ -176,6 +177,17 @@ export function createDataActions(context: DataActionContext) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           keys: selectedImportKeys,
+          reviewed: Object.fromEntries(
+            (importPreview?.items ?? [])
+              .filter((item) => selectedImportKeys.includes(item.key))
+              .map((item) => [item.key, item.source]),
+          ),
+          revisions: Object.fromEntries(
+            (importPreview?.items ?? []).map((item) => [
+              item.key,
+              item.revision,
+            ]),
+          ),
           overwriteKeys: selectedImportKeys.filter((key) =>
             protectedKeys.has(key),
           ),
@@ -194,9 +206,11 @@ export function createDataActions(context: DataActionContext) {
       setImportOpen(false);
       const imported = result.imported ?? 0;
       setNotice(
-        imported > 0
-          ? `${imported} workout ${imported === 1 ? 'entry' : 'entries'} imported from Google Sheet`
-          : 'No Liftline records needed updating.',
+        result.protected
+          ? `${imported} imported. ${result.protected} changed records were protected. Preview again to review them.`
+          : imported > 0
+            ? `${imported} workout ${imported === 1 ? 'entry' : 'entries'} imported from Google Sheet`
+            : 'No Liftline records needed updating.',
       );
     } catch (importError) {
       setSheetImportError(
@@ -218,13 +232,25 @@ export function createDataActions(context: DataActionContext) {
           'Sync your pending main and Holiday workouts before downloading a complete backup. Drafts saved only on this device are not included.',
         );
       const response = await fetch('/api/workouts/backup');
-      if (!response.ok) throw new Error('Unable to create a Liftline backup.');
+      if (!response.ok)
+        throw new Error(
+          ((await response.json()) as { error?: string }).error ??
+            'Unable to create a Liftline backup.',
+        );
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
       anchor.download = `liftline-backup-${new Date().toISOString().slice(0, 10)}.json`;
       anchor.click();
+      try {
+        localStorage.setItem(
+          'liftline.backup-download.v1',
+          new Date().toISOString(),
+        );
+      } catch {
+        /* Optional timestamp only. */
+      }
       window.setTimeout(() => URL.revokeObjectURL(url), 120000);
       setNotice(
         'Backup downloaded, including Holiday workouts. Unsaved device drafts are not included.',

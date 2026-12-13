@@ -147,6 +147,8 @@ function saveClient({ response, online = true, pending = [] } = {}) {
     mutationSequence: { current: 0 },
     foregroundSaveRevision: { current: null },
     personalRecordsFor: () => [],
+    partialHistory: { current: false },
+    scheduleSaveRefresh: () => timers.push({ delay: 3500 }),
     cacheWorkoutEntries: (entries) => cached.push(entries),
     refreshWorkoutData: async () => state.Entries,
     refreshPendingWorkouts: () => readOutbox('workout', storage),

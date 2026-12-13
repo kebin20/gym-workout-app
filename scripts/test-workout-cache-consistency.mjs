@@ -54,6 +54,12 @@ function fixture(snapshot) {
     JSON,
     encodeURIComponent,
     AbortSignal,
+    setStorageWarning: () => {},
+    storeHistory: (data) => {
+      cached = JSON.stringify(data);
+    },
+    serverSnapshot: { current: null },
+    partialHistory: { current: false },
     window: {
       localStorage: {
         getItem: () => cached,

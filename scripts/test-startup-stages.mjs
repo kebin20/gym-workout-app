@@ -114,7 +114,16 @@ function actionFixture({
     getCurrentProgrammeId: () => ctx.programmeId,
     backupData: { entries: [] },
     selectedImportKeys: ['1|A|1'],
-    importPreview: { items: [{ key: '1|A|1', status: 'protected' }] },
+    importPreview: {
+      items: [
+        {
+          key: '1|A|1',
+          status: 'protected',
+          revision: 12,
+          source: { set1Weight: 40, set1Reps: 8 },
+        },
+      ],
+    },
     exerciseDraft: { dirty: false },
     saving: false,
     programSaving: false,
@@ -229,6 +238,8 @@ test('deferred Sheet import retains explicit overwrite keys and refreshes throug
     assert.deepEqual(JSON.parse(f.requests[0].options.body), {
       keys: ['1|A|1'],
       overwriteKeys: ['1|A|1'],
+      revisions: { '1|A|1': 12 },
+      reviewed: { '1|A|1': { set1Weight: 40, set1Reps: 8 } },
     });
     assert.equal(f.requests.length, 1);
     assert.equal(f.refreshes, 1);

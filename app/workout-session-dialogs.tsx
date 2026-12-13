@@ -135,6 +135,7 @@ export function ProgramEditorDialog({
                   <div className="min-w-0 flex-1 space-y-2">
                     <Input
                       value={item.name}
+                      disabled={hasCompletedRecord}
                       aria-label={`Exercise ${index + 1} name`}
                       onChange={(event) =>
                         setProgramDraft((current) =>

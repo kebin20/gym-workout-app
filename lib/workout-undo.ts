@@ -8,6 +8,7 @@ export function undoWorkoutPayload(saved: WorkoutEntry, before?: WorkoutEntry) {
     week: saved.week,
     day: saved.day,
     exerciseOrder: saved.exerciseOrder,
+    expectedExercise: saved.exercise,
     setCount: before?.setCount ?? saved.setCount ?? 3,
     completed: Boolean(before?.completed),
     completedAt: before?.completedAt ?? null,

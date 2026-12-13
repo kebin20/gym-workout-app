@@ -55,16 +55,19 @@ import { validateWorkoutNumbers } from '@/lib/workout-validation';
 import { formatWorkoutDate, workoutCalendarDate } from '@/lib/workout-date';
 import {
   acknowledgeOutbox,
-  blockOutbox,
-  confirmOutboxResponse,
+  setAsideBlocked,
   discardOutboxRevision,
   enqueueOutbox,
   overlayOutbox,
-  readOutbox,
   retryableStatus,
-  singleFlight,
   type OutboxItem,
 } from '@/lib/workout-outbox';
+import {
+  activeHolidaySaves,
+  pendingHoliday,
+  syncHolidayQueue,
+} from '@/lib/holiday-sync';
+import { warnStorage } from '@/lib/history-storage';
 import { useOutboxRetry } from './use-outbox-retry';
 import RestTimer from './rest-timer';
 import { notificationIconHref } from './app-release';
@@ -87,6 +90,7 @@ type HolidayExercise = {
 };
 
 type HolidayDraft = {
+  expectedUpdatedAt?: string | null;
   sets: { weight: string; value: string }[];
   setCount: number;
   rir: string;
@@ -97,13 +101,6 @@ const activeSessionKey = 'liftline.holiday-active-session.v1';
 const holidayCacheKey = 'liftline.holiday-entries.v2';
 const holidayKey = (entry: { sessionId: string; exerciseOrder: number }) =>
   `${entry.sessionId}|${entry.exerciseOrder}`;
-function pendingHoliday(): OutboxItem<HolidayWorkoutEntry>[] {
-  try {
-    return readOutbox<HolidayWorkoutEntry>('holiday', localStorage);
-  } catch {
-    return [];
-  }
-}
 function readHolidayCache(): {
   entries: HolidayWorkoutEntry[];
   cursor: string | null;
@@ -137,7 +134,9 @@ function cacheHoliday(
       JSON.stringify({ entries, cursor, nextPage }),
     );
   } catch {
-    /* Server remains authoritative. */
+    warnStorage(
+      'Your Holiday history could not be cached. Stay online to save.',
+    );
   }
 }
 
@@ -339,10 +338,14 @@ function draftFromEntry(entry: HolidayWorkoutEntry, exercise: HolidayExercise) {
 
 export default function HolidayWorkout({
   appVersion,
+  mainPending = 0,
+  storageWarning,
   isOnline,
   onExit,
 }: {
   appVersion: string;
+  mainPending?: number;
+  storageWarning?: string;
   isOnline: boolean;
   onExit: () => void;
 }) {
@@ -357,12 +360,15 @@ export default function HolidayWorkout({
   const [notice, setNotice] = useState('');
   const [completeOpen, setCompleteOpen] = useState(false);
   const [exerciseDemoOpen, setExerciseDemoOpen] = useState(false);
-  const [pendingCount, setPendingCount] = useState(0);
+  const [holidayQueue, setHolidayQueue] = useState<
+    OutboxItem<HolidayWorkoutEntry>[]
+  >([]);
+  const pendingCount = holidayQueue.length;
   const [nextPage, setNextPage] = useState<string | null>(null);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [visibleSessions, setVisibleSessions] = useState(4);
   const changeSequence = useRef(0);
-  const foregroundSaveRevision = useRef<string | null>(null);
+  const [conflict, setConflict] = useState<HolidayWorkoutEntry | null>(null);
   const sessionRef = useRef(sessionId);
   sessionRef.current = sessionId;
   const selectionRef = useRef('');
@@ -419,43 +425,17 @@ export default function HolidayWorkout({
     setEntries(fresh);
     setNextPage(continuation);
   }, []);
-  const flushHoliday = useCallback(
-    () =>
-      singleFlight('holiday-outbox', async () => {
-        if (!navigator.onLine) return;
-        for (const item of pendingHoliday()) {
-          if (item.blocked || item.revision === foregroundSaveRevision.current)
-            continue;
-          try {
-            const response = await fetch('/api/holiday-workouts', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(item.payload),
-              signal: AbortSignal.timeout(15_000),
-            });
-            if (response.ok) {
-              await confirmOutboxResponse(response, 'holiday', item);
-              acknowledgeOutbox('holiday', item, localStorage);
-            } else if (!retryableStatus(response.status)) {
-              const data = (await response.json().catch(() => ({}))) as {
-                error?: string;
-              };
-              const message =
-                data.error ?? 'A Holiday workout needs review before syncing.';
-              blockOutbox('holiday', item, message, localStorage);
-              setError(message);
-            }
-          } catch {
-            /* Keep the durable item for retry. */
-          }
-        }
-        const pending = pendingHoliday();
-        setPendingCount(pending.length);
-        if (!pending.length) await refreshHoliday();
-      }),
-    [refreshHoliday],
+  const flushHoliday = useCallback(async () => {
+    await syncHolidayQueue();
+    const pending = pendingHoliday();
+    setHolidayQueue(pending);
+    if (!pending.length) await refreshHoliday();
+  }, [refreshHoliday]);
+  const blockedHoliday = holidayQueue.filter((item) => item.blocked);
+  useOutboxRetry(
+    flushHoliday,
+    Math.max(0, pendingCount - blockedHoliday.length),
   );
-  useOutboxRetry(flushHoliday, pendingCount);
 
   const plan = holidayPlans[sessionType];
   const exercise = plan[exerciseIndex] ?? plan[0];
@@ -470,9 +450,14 @@ export default function HolidayWorkout({
   );
   const exerciseDraft = useExerciseDraft(
     `holiday:${sessionId}:${sessionType}:${exercise.order}:${exercise.name}`,
-    currentEntry
-      ? draftFromEntry(currentEntry, exercise)
-      : blankDraft(exercise),
+    {
+      ...(currentEntry
+        ? draftFromEntry(currentEntry, exercise)
+        : blankDraft(exercise)),
+      expectedUpdatedAt: currentEntry?.offlinePending
+        ? currentEntry.expectedUpdatedAt
+        : (currentEntry?.updatedAt ?? null),
+    },
     !loading && Boolean(sessionId),
   );
   const draft = exerciseDraft.value;
@@ -602,7 +587,7 @@ export default function HolidayWorkout({
     const local = overlayOutbox(cache.entries, pendingHoliday(), holidayKey);
     setEntries(local);
     setNextPage(cache.nextPage);
-    setPendingCount(pendingHoliday().length);
+    setHolidayQueue(pendingHoliday());
     restore(cachedSession ?? chooseSession(local));
     setLoading(false);
     const sequence = changeSequence.current;
@@ -625,7 +610,7 @@ export default function HolidayWorkout({
       const cache = readHolidayCache();
       const pending = pendingHoliday();
       setEntries(overlayOutbox(cache.entries, pending, holidayKey));
-      setPendingCount(pending.length);
+      setHolidayQueue(pending);
     };
     window.addEventListener('storage', storageChanged);
     return () => {
@@ -697,8 +682,14 @@ export default function HolidayWorkout({
     changeSequence.current++;
     setError('');
     setNotice('');
-    const now = new Date().toISOString();
+    const now = new Date(
+      Math.max(
+        Date.now(),
+        draft.expectedUpdatedAt ? Date.parse(draft.expectedUpdatedAt) + 1 : 0,
+      ),
+    ).toISOString();
     const payload = {
+      expectedUpdatedAt: draft.expectedUpdatedAt,
       sessionId,
       sessionDate,
       sessionType,
@@ -720,7 +711,7 @@ export default function HolidayWorkout({
       rir: numberOrNull(draft.rir),
       notes: draft.notes,
       completed: true,
-      completedAt: now,
+      completedAt: currentEntry?.completedAt ?? now,
       clientUpdatedAt: now,
     };
     const queuedSave: OutboxItem<HolidayWorkoutEntry> = {
@@ -734,14 +725,14 @@ export default function HolidayWorkout({
         syncStatus: 'pending',
       },
     };
-    foregroundSaveRevision.current = queuedSave.revision;
+    activeHolidaySaves.add(queuedSave.revision);
     let staged = false;
     try {
       staged = enqueueOutbox('holiday', queuedSave, localStorage);
     } catch {
       // Keep the draft until the online request is confirmed.
     }
-    if (staged) setPendingCount(pendingHoliday().length);
+    if (staged) setHolidayQueue(pendingHoliday());
     const remember = (saved: HolidayWorkoutEntry) => {
       setEntries((current) => [
         saved,
@@ -799,8 +790,9 @@ export default function HolidayWorkout({
         error?: string;
       };
       if (!response.ok && !retryableStatus(response.status)) {
+        if (response.status === 409 && data.entry) setConflict(data.entry);
         if (staged) discardOutboxRevision('holiday', queuedSave, localStorage);
-        setPendingCount(pendingHoliday().length);
+        setHolidayQueue(pendingHoliday());
         setError(data.error ?? 'Review this exercise before saving again.');
         return;
       }
@@ -808,8 +800,9 @@ export default function HolidayWorkout({
         throw new Error(data.error ?? 'Unable to save this exercise.');
       const saved = { ...data.entry, completed: Boolean(data.entry.completed) };
       remember(saved);
+      setConflict(null);
       if (staged) acknowledgeOutbox('holiday', queuedSave, localStorage);
-      setPendingCount(pendingHoliday().length);
+      setHolidayQueue(pendingHoliday());
       exerciseDraft.clear();
       advance();
       setNotice(
@@ -818,7 +811,7 @@ export default function HolidayWorkout({
     } catch {
       keepPending();
     } finally {
-      foregroundSaveRevision.current = null;
+      activeHolidaySaves.delete(queuedSave.revision);
       setSaving(false);
     }
   }
@@ -869,8 +862,8 @@ export default function HolidayWorkout({
                 <span
                   className={`size-1.5 rounded-full ${isOnline ? 'bg-emerald-600' : 'bg-amber-500'}`}
                 />
-                {pendingCount > 0
-                  ? `${pendingCount} pending`
+                {pendingCount + mainPending > 0
+                  ? String(pendingCount + mainPending) + ' pending'
                   : exerciseDraft.dirty
                     ? exerciseDraft.persisted
                       ? 'Draft on device'
@@ -894,38 +887,138 @@ export default function HolidayWorkout({
       </header>
 
       <div className="mx-auto max-w-6xl space-y-5 py-5 pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:pl-[max(1.5rem,env(safe-area-inset-left))] sm:pr-[max(1.5rem,env(safe-area-inset-right))] md:py-8">
-        {pendingHoliday()
-          .filter((item) => item.blocked)
-          .map((item) => (
-            <div
-              key={item.key}
-              className="rounded-xl border border-red-200 bg-white p-3 text-sm"
-            >
-              <p>{item.blocked} Your local inputs are kept.</p>
+        {storageWarning && (
+          <output className="block rounded-xl border bg-amber-50 p-3 text-sm text-amber-950">
+            {storageWarning}
+          </output>
+        )}
+        {conflict &&
+          conflict.sessionId === sessionId &&
+          conflict.exerciseOrder === exercise.order && (
+            <div className="rounded-xl border bg-white p-3 text-sm">
+              <p className="font-medium">
+                Saved version of {conflict.exercise}
+              </p>
+              <p className="break-words">
+                {([1, 2, 3, 4, 5] as const)
+                  .slice(0, conflict.setCount)
+                  .map((i) => {
+                    const weight = conflict[`set${i}Weight`];
+                    const value = conflict[`set${i}Value`];
+                    return (
+                      (weight == null ? '' : weight + ' kg × ') +
+                      (value ?? '–') +
+                      (conflict.metric === 'seconds' ? ' sec' : ' reps')
+                    );
+                  })
+                  .join(' · ')}{' '}
+                · RIR {conflict.rir ?? '–'} {conflict.notes}
+              </p>
               <Button
+                className="mt-2 mr-2"
                 variant="outline"
-                className="mt-2"
                 onClick={() => {
-                  changeSequence.current++;
-                  setSessionId(item.record.sessionId);
-                  setSessionDate(item.record.sessionDate);
-                  setSessionType(item.record.sessionType);
-                  setExerciseIndex(
-                    Math.max(
-                      0,
-                      holidayPlans[item.record.sessionType].findIndex(
-                        (exercise) =>
-                          exercise.order === item.record.exerciseOrder,
-                      ),
-                    ),
+                  setDraft({
+                    ...draftFromEntry(conflict, exercise),
+                    expectedUpdatedAt: conflict.updatedAt,
+                  });
+                  setConflict(null);
+                  setError('');
+                  setNotice('Saved values loaded. Review before saving.');
+                }}
+              >
+                Use saved values
+              </Button>
+              <Button
+                className="mt-2"
+                variant="outline"
+                onClick={() => {
+                  setDraft((current) => ({
+                    ...current,
+                    expectedUpdatedAt: conflict.updatedAt,
+                  }));
+                  setConflict(null);
+                  setError('');
+                  setNotice(
+                    'Review your inputs and save to update this version.',
                   );
                 }}
               >
-                Review pending Holiday exercise
+                Keep my edits for review
               </Button>
             </div>
-          ))}
-        {pendingCount > 0 && (
+          )}
+        {blockedHoliday.map((item) => (
+          <div
+            key={item.key}
+            className="rounded-xl border border-red-200 bg-white p-3 text-sm"
+          >
+            <p>
+              {item.record.exercise} · {item.record.sessionDate}
+            </p>
+            <p>{item.blocked} Your local inputs are kept.</p>
+            <Button
+              className="mt-2 mr-2"
+              variant="outline"
+              disabled={saving || exerciseDraft.dirty}
+              onClick={() => {
+                if (
+                  !window.confirm(
+                    'Move this unsynced workout to device recovery only? This keeps a local copy and stops retries.',
+                  )
+                )
+                  return;
+                try {
+                  setAsideBlocked('holiday', item, localStorage);
+                  const pending = pendingHoliday();
+                  setHolidayQueue(pending);
+                  setEntries(
+                    overlayOutbox(
+                      readHolidayCache().entries,
+                      pending,
+                      holidayKey,
+                    ),
+                  );
+                  setConflict(null);
+                  setNotice(
+                    'Moved to device recovery. You can export it from Progress → Data.',
+                  );
+                  void refreshHoliday().catch(() =>
+                    setError('Reconnect to load the saved version.'),
+                  );
+                } catch {
+                  setError(
+                    'Could not set this record aside. Export device recovery first.',
+                  );
+                }
+              }}
+            >
+              Move to recovery
+            </Button>
+            <Button
+              variant="outline"
+              className="mt-2"
+              onClick={() => {
+                changeSequence.current++;
+                setSessionId(item.record.sessionId);
+                setSessionDate(item.record.sessionDate);
+                setSessionType(item.record.sessionType);
+                setExerciseIndex(
+                  Math.max(
+                    0,
+                    holidayPlans[item.record.sessionType].findIndex(
+                      (exercise) =>
+                        exercise.order === item.record.exerciseOrder,
+                    ),
+                  ),
+                );
+              }}
+            >
+              Review pending Holiday exercise
+            </Button>
+          </div>
+        ))}
+        {pendingCount > blockedHoliday.length && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-200 bg-teal-50 p-3 text-sm">
             <span>
               {pendingCount} Holiday changes saved only on this device. Keep
@@ -1102,6 +1195,7 @@ export default function HolidayWorkout({
                           onClick={() =>
                             setDraft({
                               ...draftFromEntry(previousEntry, exercise),
+                              expectedUpdatedAt: draft.expectedUpdatedAt,
                               notes: '',
                             })
                           }

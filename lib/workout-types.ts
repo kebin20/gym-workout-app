@@ -1,4 +1,4 @@
-import type { TrainingDay } from '@/lib/routine';
+import { correctedExerciseName, type TrainingDay } from '@/lib/routine';
 
 export type SyncStatus = 'pending' | 'synced' | 'failed' | 'not_applicable';
 
@@ -71,3 +71,29 @@ export const workoutSelectColumns = `id, week, day, exercise_order AS exerciseOr
 export const sessionExerciseSelectColumns = `id, week, day, exercise_order AS exerciseOrder,
   display_order AS displayOrder, name, target_sets AS targetSets, rep_range AS repRange,
   rest, muscles, alternative, skipped, custom, updated_at AS updatedAt`;
+
+// A sync status update changes the delivery revision, but not workout content.
+export function workoutContent(entry: WorkoutEntry) {
+  return JSON.stringify([
+    entry.week,
+    entry.day,
+    entry.exerciseOrder,
+    correctedExerciseName(
+      entry.week,
+      entry.day,
+      entry.exerciseOrder,
+      entry.exercise,
+    ),
+    entry.target,
+    entry.setCount,
+    Boolean(entry.completed),
+    entry.completedAt,
+    entry.rir,
+    entry.notes,
+    ...([1, 2, 3, 4, 5] as const).flatMap((n) => [
+      entry[`set${n}Weight`],
+      entry[`set${n}Reps`],
+      entry[`set${n}Rir`],
+    ]),
+  ]);
+}

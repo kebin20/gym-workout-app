@@ -1,5 +1,5 @@
 import type { WorkoutEntry } from '@/lib/workout-types';
-import { exerciseIdentity } from './exercise-identity';
+import { exerciseIdentity, isTimedEntry } from './exercise-identity';
 
 const setNumbers = [1, 2, 3, 4, 5] as const;
 
@@ -8,6 +8,8 @@ export function workoutMetrics(entry: WorkoutEntry) {
   let maxReps = 0;
   let volume = 0;
   let estimatedMax = 0;
+  const timed = isTimedEntry(entry);
+  let longestHold = 0;
   let sets = 0;
 
   for (const set of setNumbers) {
@@ -15,6 +17,10 @@ export function workoutMetrics(entry: WorkoutEntry) {
     const reps = Number(entry[`set${set}Reps`] ?? 0);
     if (reps <= 0) continue;
     sets += 1;
+    if (timed) {
+      longestHold = Math.max(longestHold, reps);
+      continue;
+    }
     maxWeight = Math.max(maxWeight, weight);
     maxReps = Math.max(maxReps, reps);
     volume += weight * reps;
@@ -24,6 +30,8 @@ export function workoutMetrics(entry: WorkoutEntry) {
 
   return {
     sets,
+    timed,
+    longestHold,
     maxWeight: Math.round(maxWeight * 10) / 10,
     maxReps,
     volume: Math.round(volume * 10) / 10,
@@ -35,6 +43,7 @@ type Metrics = ReturnType<typeof workoutMetrics>;
 
 const recordMetrics = [
   ['maxWeight', 'Heaviest weight'],
+  ['longestHold', 'Longest hold'],
   ['maxReps', 'Most reps'],
   ['volume', 'Exercise volume'],
   ['estimatedMax', 'Estimated strength'],

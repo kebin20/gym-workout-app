@@ -1,4 +1,5 @@
 'use client';
+import { isTimedEntry } from '@/lib/exercise-identity';
 import { phaseForWeek } from '@/lib/training-weeks';
 
 import { useRef, useState } from 'react';
@@ -162,7 +163,7 @@ export default function HistoryEditDialog({
                           ? 'Weight (kg)'
                           : field === 'rir'
                             ? 'RIR'
-                            : /plank/i.test(entry.exercise)
+                            : isTimedEntry(entry)
                               ? 'Seconds'
                               : 'Reps'}
                         <Input

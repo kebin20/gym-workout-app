@@ -8,6 +8,8 @@ import {
   correctedExerciseName,
   type TrainingDay,
 } from './routine';
+import { isTimedEntry } from './exercise-identity';
+export { isTimedEntry };
 import type { WorkoutEntry } from './workout-types';
 
 export type ReportSet = {
@@ -32,8 +34,6 @@ export const reportWeekLabel = (week: number) =>
 export type DayReportScope =
   | { kind: 'all' }
   | { kind: 'recent'; currentWeek: number };
-export const isTimedEntry = (entry: WorkoutEntry) =>
-  /plank/i.test(entry.exercise) || /\bsec(?:onds?)?\b/i.test(entry.target);
 export function reportMetrics(entry: WorkoutEntry) {
   const sets = reportSets(entry).filter(
     (set) =>

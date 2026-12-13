@@ -23,12 +23,14 @@ import {
 import {
   sessionExerciseSelectColumns,
   workoutSelectColumns,
+  workoutContent,
   type SessionExercise,
   type WorkoutEntry,
   type SetRirValues,
 } from '@/lib/workout-types';
 
 type WorkoutPayload = SetRirValues & {
+  expectedExercise?: string;
   programmeId?: string;
   week: number;
   day: TrainingDay;
@@ -143,12 +145,13 @@ async function resolveExercise(
         correctedSessionExercise(sessionExercise),
       ),
       custom: Boolean(sessionExercise.custom),
+      planName: sessionExercise.name,
     };
 
   const exercise = routineForWeek(week).find(
     (item) => item.day === day && item.order === exerciseOrder,
   );
-  return exercise ? { exercise, custom: false } : null;
+  return exercise ? { exercise, custom: false, planName: null } : null;
 }
 
 async function finishSheetSync(saved: WorkoutEntry, programmeId: string) {
@@ -324,6 +327,17 @@ export async function POST(request: Request) {
     if (!resolved)
       return Response.json({ error: 'Exercise not found.' }, { status: 404 });
     const { exercise, custom } = resolved;
+    if (
+      body.expectedExercise !== undefined &&
+      body.expectedExercise !== exercise.name
+    )
+      return Response.json(
+        {
+          error:
+            'This exercise has changed in the plan. Review the original workout before syncing.',
+        },
+        { status: 409 },
+      );
     const setCount =
       body.setCount == null ? exercise.targetSets : Number(body.setCount);
     if (
@@ -380,6 +394,7 @@ export async function POST(request: Request) {
       set1_rir, set2_rir, set3_rir, set4_rir, set5_rir
     ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?
     WHERE ${programmeGuardSql}
+      AND (SELECT name FROM session_exercises WHERE week=? AND day=? AND exercise_order=?) IS ?
       AND (? IS NULL OR EXISTS (
         SELECT 1 FROM workout_entries WHERE week = ? AND day = ? AND exercise_order = ? AND updated_at = ?
       ))
@@ -400,6 +415,9 @@ export async function POST(request: Request) {
       ,set4_rir = CASE WHEN ? THEN excluded.set4_rir ELSE workout_entries.set4_rir END
       ,set5_rir = CASE WHEN ? THEN excluded.set5_rir ELSE workout_entries.set5_rir END
     WHERE excluded.updated_at > workout_entries.updated_at
+      AND (workout_entries.completed=0 OR workout_entries.exercise=excluded.exercise
+        OR (excluded.week BETWEEN 1 AND 12 AND excluded.day='A' AND excluded.exercise_order=4
+        AND workout_entries.exercise='Seated Leg Curl' AND excluded.exercise='Leg Extension'))
       AND ? IS NOT NULL AND workout_entries.updated_at = ?`)
       .bind(
         week,
@@ -430,6 +448,10 @@ export async function POST(request: Request) {
         nullableNumber(body.set4Rir),
         nullableNumber(body.set5Rir),
         programmeId,
+        week,
+        day,
+        exerciseOrder,
+        resolved.planName,
         body.expectedUpdatedAt ?? null,
         week,
         day,
@@ -470,7 +492,10 @@ export async function POST(request: Request) {
       );
     // A timestamp alone is not an acknowledgement: competing requests can
     // share one millisecond. Only an exact replay may confirm a skipped write.
-    if (!replaysWorkoutSave(saved, body, updatedAt, completedAt, setCount))
+    if (
+      saved.exercise !== exercise.name ||
+      !replaysWorkoutSave(saved, body, updatedAt, completedAt, setCount)
+    )
       return Response.json(
         {
           error:
@@ -543,7 +568,8 @@ export async function PATCH(request: Request) {
     if (
       !existing ||
       existing.updatedAt !== body.expectedUpdatedAt ||
-      existing.serverRevision !== body.expectedServerRevision
+      (existing.serverRevision !== body.expectedServerRevision &&
+        workoutContent(existing) !== body.expectedContent)
     )
       return Response.json(
         {
@@ -584,23 +610,45 @@ export async function PATCH(request: Request) {
       body[`set${set}Reps`],
       body[`set${set}Rir`],
     ]);
-    const write = await db
-      .prepare(`UPDATE workout_entries SET ${columns.map((column) => `${column} = ?`).join(', ')},
+    const commit = (revision: number) =>
+      db
+        .prepare(`UPDATE workout_entries SET ${columns.map((column) => `${column} = ?`).join(', ')},
       rir = ?, notes = ?, updated_at = ?, sync_status = ?, sheet_synced_at = NULL, sync_error = ?
       WHERE id = ? AND updated_at = ? AND server_revision = ? AND ${programmeGuardSql}`)
-      .bind(
-        ...values,
-        body.rir,
-        body.notes,
-        updatedAt,
-        syncStatus,
-        syncError,
-        existing.id,
-        body.expectedUpdatedAt,
-        body.expectedServerRevision,
-        programmeId,
+        .bind(
+          ...values,
+          body.rir,
+          body.notes,
+          updatedAt,
+          syncStatus,
+          syncError,
+          existing.id,
+          body.expectedUpdatedAt,
+          revision,
+          programmeId,
+        )
+        .run();
+    let write = await commit(existing.serverRevision!);
+    // A Sheet acknowledgement can race the conditional UPDATE itself.
+    // Re-read once, and retry only against identical reviewed content.
+    if (
+      !write.meta.changes &&
+      body.expectedContent === workoutContent(existing)
+    ) {
+      const latest = await db
+        .prepare(
+          `SELECT ${workoutSelectColumns} FROM workout_entries WHERE id = ?`,
+        )
+        .bind(existing.id)
+        .first<WorkoutEntry>();
+      if (
+        latest &&
+        latest.updatedAt === existing.updatedAt &&
+        latest.serverRevision !== existing.serverRevision &&
+        workoutContent(latest) === body.expectedContent
       )
-      .run();
+        write = await commit(latest.serverRevision!);
+    }
     if (
       !write.meta.changes ||
       !programmeMatches(programmeId, await activeProgrammeId(db))

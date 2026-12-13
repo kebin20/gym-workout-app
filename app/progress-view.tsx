@@ -15,6 +15,7 @@ import {
   Target,
   TrendingUp,
 } from 'lucide-react';
+import { formatSet, isTimedEntry } from '@/lib/exercise-identity';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -60,6 +61,7 @@ const AdvancedInsights = lazy(() => import('./advanced-insights'));
 const StartupDetails = lazy(() => import('./startup-details'));
 const setNumbers = [1, 2, 3, 4, 5] as const;
 function entryVolume(entry: WorkoutEntry) {
+  if (isTimedEntry(entry)) return 0;
   return setNumbers.reduce((sum, set) => {
     const weight = entry[`set${set}Weight`];
     const reps = entry[`set${set}Reps`];
@@ -129,10 +131,7 @@ export function HistoryWeekDisclosure({
                 key={set.set}
                 className="rounded-lg border border-border/80 bg-card px-2 py-1 font-sans text-sm font-medium"
               >
-                Set {set.set}:{' '}
-                {set.weight == null
-                  ? `${set.reps} ${/\bsec(?:onds?)?\b/i.test(entry.target) || exerciseNameMatches(entry, 'Plank') ? 'sec' : 'reps'}`
-                  : `${set.weight} kg × ${set.reps}`}
+                Set {set.set}: {formatSet(entry, set)}
                 {entry[`set${set.set}Rir`] != null &&
                   ` · RIR ${entry[`set${set.set}Rir`]}`}
               </span>
@@ -386,6 +385,7 @@ export default function ProgressView({
       ...workoutMetrics(entry),
     }));
 
+  const timed = selectedProgressData.at(-1)?.timed;
   return (
     <section>
       <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
@@ -561,8 +561,9 @@ export default function ProgressView({
               <TrendingUp className="size-5 text-primary" /> Exercise progress
             </CardTitle>
             <CardDescription className="mt-1 font-sans">
-              Top weight and estimated strength for one exercise across the
-              programme.
+              {timed
+                ? 'Longest hold per session, in seconds.'
+                : 'Top weight and estimated strength across the programme.'}
             </CardDescription>
           </div>
           <select
@@ -599,12 +600,22 @@ export default function ProgressView({
               <div className="grid grid-cols-2 gap-3 lg:grid-cols-1">
                 {[
                   [
-                    'Latest top weight',
-                    `${selectedProgressData.at(-1)?.maxWeight ?? 0} kg`,
+                    timed ? 'Latest hold' : 'Latest top weight',
+                    timed
+                      ? String(selectedProgressData.at(-1)?.longestHold) +
+                        ' sec'
+                      : `${selectedProgressData.at(-1)?.maxWeight ?? 0} kg`,
                   ],
                   [
-                    'Latest estimated 1RM',
-                    `${selectedProgressData.at(-1)?.estimatedMax ?? 0} kg`,
+                    timed ? 'Longest hold' : 'Latest estimated 1RM',
+                    timed
+                      ? String(
+                          selectedProgressData.reduce(
+                            (best, item) => Math.max(best, item.longestHold),
+                            0,
+                          ),
+                        ) + ' sec'
+                      : `${selectedProgressData.at(-1)?.estimatedMax ?? 0} kg`,
                   ],
                   ['Sessions logged', String(selectedProgressData.length)],
                 ].map(([label, value]) => (

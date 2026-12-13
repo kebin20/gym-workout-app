@@ -1,4 +1,8 @@
-const prefixes = ['liftline.outbox.v2.', 'liftline.exercise-draft.v2.'];
+const prefixes = [
+  'liftline.set-aside.v1.',
+  'liftline.outbox.v2.',
+  'liftline.exercise-draft.v2.',
+];
 const keys = new Set([
   'liftline.pending-workouts.v1',
   'liftline.exercise-drafts.v1',

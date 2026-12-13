@@ -76,6 +76,14 @@ Recent highlights:
 
 <summary>Full changelog</summary>
 
+### v3.20.0 — Workout history and recovery
+
+- Offline saves check the exercise identity. Holiday edits also check the saved version.
+- Sheet imports protect newer changes and extra sets. Backup previews check restore limits.
+- Larger histories use IndexedDB with a compact startup copy. Post-save refreshes request changes only when a full baseline is available.
+- Timed exercises track hold duration separately from lifting volume and estimated strength.
+- Review pending saves, move blocked records to device recovery and check local storage and backup status.
+
 ### v3.19.0 — Ongoing Phase 1
 
 - Continue Phase 1 through Week 13 and beyond, with no fixed ending or automatic Phase 2 switch. Existing Phase 2 records retain their identity and remain available by explicit phase selection.

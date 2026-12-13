@@ -60,7 +60,11 @@ test('workout timestamps use the Tokyo calendar day at midnight, month and year 
     const before = date.toISOString();
     assert.equal(workoutCalendarDate(date), key);
     assert.equal(formatWorkoutDate(date), label);
-    assert.equal(date.toISOString(), before, 'formatting must not mutate instants');
+    assert.equal(
+      date.toISOString(),
+      before,
+      'formatting must not mutate instants',
+    );
   }
 });
 
@@ -197,7 +201,7 @@ test('reopening Holiday restores the cached session identity and date, including
       setExerciseIndex() {},
       setEntries() {},
       setNextPage() {},
-      setPendingCount() {},
+      setHolidayQueue() {},
       setLoading() {},
       setError(error) {
         assert.fail(error);

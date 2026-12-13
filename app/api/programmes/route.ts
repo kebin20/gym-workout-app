@@ -107,7 +107,7 @@ export async function POST(request: Request) {
     const gate = `EXISTS (SELECT 1 FROM programme_archives WHERE id=? AND created_at=?) AND ${programmeGuardSql}`;
     const statements = [
       env.DB.prepare(
-        `INSERT INTO programme_archives (id,label,created_at,snapshot) SELECT ?,?,?,${programmeSnapshotSql} WHERE ${programmeGuardSql} AND EXISTS(SELECT 1 FROM workout_entries) AND NOT EXISTS(SELECT 1 FROM programme_archives WHERE id=?)`,
+        `INSERT INTO programme_archives (id,label,created_at,snapshot) SELECT ?,?,?,snapshot FROM (SELECT ${programmeSnapshotSql} AS snapshot) WHERE length(CAST(snapshot AS BLOB)) <= 1900000 AND ${programmeGuardSql} AND EXISTS(SELECT 1 FROM workout_entries) AND NOT EXISTS(SELECT 1 FROM programme_archives WHERE id=?)`,
       ).bind(
         archiveId,
         `Programme archived ${now.slice(0, 10)}`,
@@ -144,7 +144,7 @@ export async function POST(request: Request) {
       return Response.json(
         {
           error:
-            'No records to archive, or the programme was already changed. Reload and review.',
+            'The programme is empty, changed or too large to archive safely. No records were moved. Download a full backup before trying again.',
         },
         { status: 409 },
       );

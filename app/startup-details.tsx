@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { historyStorageKey, type HistorySnapshot } from '@/lib/history-storage';
 import { appVersion } from './app-release';
 import { startupTimingRows } from '@/lib/startup-timing';
 import {
@@ -15,12 +16,48 @@ import {
 export default function StartupDetails({ onClose }: { onClose: () => void }) {
   const [offline, setOffline] = useState('Checking…');
   const [storage, setStorage] = useState('Checking…');
+  const [usage, setUsage] = useState('Unavailable');
+  const [{ history, backup }] = useState(() => {
+    let backup = 'No download recorded here';
+    let history = 'No local history';
+    try {
+      const time = localStorage.getItem('liftline.backup-download.v1');
+      if (time) backup = new Date(time).toLocaleString();
+      const snapshot = JSON.parse(
+        localStorage.getItem(historyStorageKey) ?? 'null',
+      ) as HistorySnapshot | null;
+      if (snapshot)
+        history =
+          String(snapshot.totalRows ?? snapshot.entries.length) +
+          ' exercises · ' +
+          (snapshot.resumeWeek ? 'IndexedDB + startup cache' : 'Local cache') +
+          (snapshot.cachedAt
+            ? ' · ' + new Date(snapshot.cachedAt).toLocaleString()
+            : '');
+    } catch {
+      history = 'Cache unavailable';
+    }
+    return { history, backup };
+  });
   const ready = performance.getEntriesByName('liftline:ready')[0];
   const installed =
     window.matchMedia('(display-mode: standalone)').matches ||
     (navigator as Navigator & { standalone?: boolean }).standalone === true;
   useEffect(() => {
     let cancelled = false;
+    void navigator.storage
+      ?.estimate?.()
+      .then(({ usage, quota }) => {
+        if (!cancelled && usage != null && quota)
+          setUsage(
+            (usage / 1048576).toFixed(1) +
+              ' MB of ' +
+              Math.round(quota / 1048576).toLocaleString() +
+              ' MB estimated',
+          );
+      })
+      .catch(() => {});
+
     void (async () => {
       try {
         if (!('caches' in window)) throw Error('Unavailable');
@@ -92,6 +129,9 @@ export default function StartupDetails({ onClose }: { onClose: () => void }) {
             ['Home Screen mode', installed ? 'Yes' : 'No'],
             ['Offline interface', offline],
             ['Device storage', storage],
+            ['Site storage used', usage],
+            ['Workout cache', history],
+            ['Last backup download requested', backup],
           ].map(([label, value]) => (
             <div key={label}>
               <dt className="text-muted-foreground">{label}</dt>

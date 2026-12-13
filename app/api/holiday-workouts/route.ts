@@ -189,7 +189,8 @@ export async function POST(request: Request) {
         set1_weight, set1_value, set2_weight, set2_value, set3_weight, set3_value,
         set4_weight, set4_value, set5_weight, set5_value, set_count, rir, notes,
         completed, completed_at, sync_status, sheet_synced_at, sync_error, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?)
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?
+      WHERE ? IS NULL OR EXISTS (SELECT 1 FROM holiday_workout_entries WHERE session_id=? AND exercise_order=? AND updated_at=?)
       ON CONFLICT(session_id, exercise_order) DO UPDATE SET
         session_date = excluded.session_date, session_type = excluded.session_type,
         exercise = excluded.exercise, target = excluded.target, metric = excluded.metric,
@@ -202,7 +203,7 @@ export async function POST(request: Request) {
         completed = excluded.completed, completed_at = excluded.completed_at,
         sync_status = 'pending', sheet_synced_at = NULL, sync_error = NULL,
         updated_at = excluded.updated_at
-      WHERE excluded.updated_at > holiday_workout_entries.updated_at`)
+      WHERE excluded.updated_at > holiday_workout_entries.updated_at AND holiday_workout_entries.updated_at = ?`)
       .bind(
         sessionId,
         body.sessionDate,
@@ -227,6 +228,11 @@ export async function POST(request: Request) {
         body.completed ? 1 : 0,
         completedAt,
         updatedAt,
+        body.expectedUpdatedAt ?? null,
+        sessionId,
+        exerciseOrder,
+        body.expectedUpdatedAt ?? null,
+        body.expectedUpdatedAt ?? null,
       )
       .run();
 
@@ -238,7 +244,26 @@ export async function POST(request: Request) {
       .bind(sessionId, exerciseOrder)
       .first<HolidayWorkoutEntry>();
 
-    if (saved && saved.updatedAt !== updatedAt)
+    // An exact replay is safe even after the Sheet status has changed.
+    if (
+      !saved ||
+      saved.updatedAt !== updatedAt ||
+      saved.sessionDate !== body.sessionDate ||
+      saved.sessionType !== sessionType ||
+      saved.exercise !== String(body.exercise ?? '').slice(0, 160) ||
+      saved.target !== String(body.target ?? '').slice(0, 120) ||
+      saved.metric !== metric ||
+      saved.setCount !== setCount ||
+      saved.rir !== nullableNumber(body.rir) ||
+      saved.notes !== String(body.notes ?? '').slice(0, 1000) ||
+      Boolean(saved.completed) !== body.completed ||
+      (body.completedAt && saved.completedAt !== completedAt) ||
+      ([1, 2, 3, 4, 5] as const).some(
+        (set) =>
+          saved[`set${set}Value`] !== values[set - 1] ||
+          saved[`set${set}Weight`] !== nullableNumber(body[`set${set}Weight`]),
+      )
+    )
       return Response.json(
         {
           error:
@@ -247,11 +272,14 @@ export async function POST(request: Request) {
         },
         { status: 409 },
       );
-    if (saved && writeResult.meta.changes > 0) {
+    if (writeResult.meta.changes > 0) {
       waitUntil(finishSheetSync(saved).then(() => undefined));
     }
 
-    return Response.json({ entry: saved, sheetSyncQueued: Boolean(saved) });
+    return Response.json({
+      entry: saved,
+      sheetSyncQueued: writeResult.meta.changes > 0,
+    });
   } catch (error) {
     return Response.json(
       {

@@ -6,7 +6,11 @@ import {
   programmeMatches,
 } from '@/lib/programme-storage';
 
-import { routineForWeek, type TrainingDay } from '@/lib/routine';
+import {
+  correctedExerciseName,
+  routineForWeek,
+  type TrainingDay,
+} from '@/lib/routine';
 import {
   sessionExerciseSelectColumns,
   type SessionExercise,
@@ -124,39 +128,58 @@ export async function POST(request: Request) {
       );
     }
 
-    const completedCustom = await env.DB.prepare(
-      `SELECT exercise_order AS exerciseOrder FROM workout_entries
-       WHERE week = ? AND day = ? AND exercise_order >= 100 AND completed = 1`,
+    const logged = await env.DB.prepare(
+      `SELECT exercise_order AS exerciseOrder,exercise FROM workout_entries
+       WHERE week = ? AND day = ? AND completed = 1`,
     )
       .bind(week, day)
-      .all<{ exerciseOrder: number }>();
-    const keptOrders = new Set(
-      validExercises.map((exercise) => exercise.exerciseOrder),
-    );
+      .all<{ exerciseOrder: number; exercise: string }>();
     if (
-      completedCustom.results.some(
-        (entry) => !keptOrders.has(entry.exerciseOrder),
-      )
+      logged.results.some((entry) => {
+        const next = validExercises.find(
+          (item) => item.exerciseOrder === entry.exerciseOrder,
+        );
+        return (
+          !next ||
+          (next.name !== entry.exercise &&
+            next.name !==
+              correctedExerciseName(
+                week,
+                day,
+                entry.exerciseOrder,
+                entry.exercise,
+              ))
+        );
+      })
     ) {
       return Response.json(
         {
           error:
-            'A completed custom exercise cannot be removed. Mark it skipped instead.',
+            'A logged exercise cannot be renamed or removed. Mark it skipped instead.',
         },
         { status: 409 },
       );
     }
 
+    // Recheck the logged identities in the same transaction as the plan
+    // replacement. A second device may have saved after the read above.
+    const gate = `${programmeGuardSql} AND NOT EXISTS (
+      SELECT 1 FROM workout_entries w WHERE w.week=? AND w.day=? AND w.completed=1
+      AND NOT EXISTS (SELECT 1 FROM json_each(?) e
+        WHERE json_extract(e.value,'$.exerciseOrder')=w.exercise_order
+          AND json_extract(e.value,'$.exercise')=w.exercise))`;
+    const args = [programmeId, week, day, JSON.stringify(logged.results)];
     const statements = [
+      env.DB.prepare(`SELECT 1 WHERE ${gate}`).bind(...args),
       env.DB.prepare(
-        `DELETE FROM session_exercises WHERE week = ? AND day = ? AND ${programmeGuardSql}`,
-      ).bind(week, day, programmeId),
+        `DELETE FROM session_exercises WHERE week = ? AND day = ? AND ${gate}`,
+      ).bind(week, day, ...args),
       ...validExercises.map((exercise) =>
         env
           .DB!.prepare(`INSERT INTO session_exercises (
         week, day, exercise_order, display_order, name, target_sets, rep_range, rest,
         muscles, alternative, skipped, custom, updated_at
-      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${programmeGuardSql}`)
+      ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${gate}`)
           .bind(
             exercise.week,
             exercise.day,
@@ -171,11 +194,19 @@ export async function POST(request: Request) {
             exercise.skipped ? 1 : 0,
             exercise.custom ? 1 : 0,
             exercise.updatedAt,
-            programmeId,
+            ...args,
           ),
       ),
     ];
-    await env.DB.batch(statements);
+    const [check] = await env.DB.batch(statements);
+    if (!check.results.length)
+      return Response.json(
+        {
+          error:
+            'A workout or programme changed. Reload before editing the plan.',
+        },
+        { status: 409 },
+      );
     if (!programmeMatches(programmeId, await activeProgrammeId(env.DB)))
       return Response.json(
         { error: 'The programme changed while editing. Reload.' },

@@ -49,3 +49,17 @@ export function effortValues(entry: WorkoutEntry): number[] {
       ? [entry.rir]
       : [];
 }
+
+export function isTimedEntry(entry: Pick<WorkoutEntry, 'exercise' | 'target'>) {
+  return (
+    /\bsec(?:onds?)?\b/i.test(entry.target) || /\bplank\b/i.test(entry.exercise)
+  );
+}
+export function formatSet(
+  entry: WorkoutEntry,
+  set: { weight?: number | null; reps: number },
+) {
+  const timed = isTimedEntry(entry);
+  const unit = timed ? ' sec' : set.weight == null ? ' reps' : '';
+  return (set.weight == null ? '' : set.weight + ' kg × ') + set.reps + unit;
+}

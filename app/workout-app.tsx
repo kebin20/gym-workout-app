@@ -53,9 +53,15 @@ import {
   outboxStorageIssue,
   confirmOutboxResponse,
 } from '@/lib/workout-outbox';
+import { workoutContent } from '@/lib/workout-types';
 import { undoWorkoutPayload } from '@/lib/workout-undo';
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import {
+  exerciseNameMatches,
+  formatSet,
+  isTimedEntry,
+} from '@/lib/exercise-identity';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -87,18 +93,24 @@ import {
 } from '@/lib/routine';
 import {
   planForSession,
+  indexByWeek,
   workoutDraftKey,
   correctedSessionExercise,
   type PlannedExercise,
 } from '@/lib/session-plan';
 import { correctedExerciseName } from '@/lib/routine';
-import type { DataActionContext, DataActionName } from './workout-data-actions';
+import type {
+  BackupSummary,
+  SheetImportPreview,
+  DataActionContext,
+  DataActionName,
+} from './workout-data-actions';
+import { pendingHoliday, syncHolidayQueue } from '@/lib/holiday-sync';
 import { deviceRecoverySnapshot } from '@/lib/device-recovery';
 import {
   programmeOutboxKey,
   overlayProgrammeRecords,
 } from '@/lib/programme-client';
-import { exerciseNameMatches } from '@/lib/exercise-identity';
 import {
   personalRecordsFor,
   totalPersonalRecords,
@@ -106,6 +118,13 @@ import {
 import { findStartupWeek } from '@/lib/startup-week';
 import { latestDraftKey } from '@/lib/exercise-drafts';
 import { isBundledApp } from '@/lib/client-runtime';
+import {
+  expandHistory,
+  storeHistory,
+  storageWarningEvent,
+  warnStorage,
+  type HistorySnapshot,
+} from '@/lib/history-storage';
 import { retainInstalledStorage } from '@/lib/startup-storage';
 import { observeWorkoutLoggerReady } from '@/lib/startup-readiness';
 import { markStartup } from '@/lib/startup-timing';
@@ -134,6 +153,7 @@ import {
   acknowledgeOutbox,
   blockOutbox,
   discardOutboxRevision,
+  setAsideBlocked,
   enqueueOutbox,
   migrateWorkoutOutbox,
   readOutbox,
@@ -168,6 +188,7 @@ type SheetSyncResult = {
 };
 
 type WorkoutPayload = SetRirValues & {
+  expectedExercise?: string;
   expectedUpdatedAt?: string | null;
   programmeId?: string;
   week: number;
@@ -192,33 +213,6 @@ type WorkoutPayload = SetRirValues & {
 };
 
 type PendingWorkout = OutboxItem<WorkoutEntry> & { payload: WorkoutPayload };
-
-type BackupSummary = {
-  workoutRecords: number;
-  newWorkoutRecords: number;
-  replacedWorkoutRecords: number;
-  sessionChanges: number;
-  newSessionChanges: number;
-  bodyMeasurements?: number;
-  readinessChecks?: number;
-  holidayRecords?: number;
-  archivedProgrammes?: number;
-};
-
-type SheetImportItem = {
-  key: string;
-  status: 'new' | 'unchanged' | 'protected';
-  source: WorkoutEntry;
-  liftlineUpdatedAt: string | null;
-  sheetCompletedAt: string | null;
-};
-
-type SheetImportPreview = {
-  ok: boolean;
-  items: SheetImportItem[];
-  summary: { new: number; unchanged: number; protected: number };
-  message?: string;
-};
 
 const workoutCacheKey = 'liftline.workout-entries.v1';
 const sessionExerciseCacheKey = 'liftline.session-exercises.v1';
@@ -256,16 +250,15 @@ function normaliseSessionExercises(exercises: SessionExercise[]) {
   }));
 }
 
-function readCachedWorkoutEntries(): {
-  entries: WorkoutEntry[];
-  syncedAt: string | null;
-  programmeId: string;
-} | null {
+function readCachedWorkoutEntries(): HistorySnapshot | null {
   try {
     const cached = window.localStorage.getItem(workoutCacheKey);
     if (!cached) return null;
     const parsed = JSON.parse(cached) as {
       entries?: WorkoutEntry[];
+      resumeWeek?: number;
+      totalRows?: number;
+      cachedAt?: number;
       syncedAt?: string;
       programmeId?: string;
     };
@@ -275,8 +268,12 @@ function readCachedWorkoutEntries(): {
     const entries = parsed.entries.filter((entry) => !entry.offlinePending);
     return {
       entries: normaliseWorkoutEntries(entries),
+      cachedAt: parsed.cachedAt ?? 0,
+      resumeWeek: parsed.resumeWeek,
+      totalRows: parsed.totalRows,
       programmeId: parsed.programmeId ?? 'initial',
       syncedAt:
+        !parsed.resumeWeek &&
         entries.length === parsed.entries.length &&
         typeof parsed.syncedAt === 'string'
           ? parsed.syncedAt
@@ -295,22 +292,27 @@ function cacheWorkoutEntries(
   // UI state may contain an optimistic replacement over a server row. Leave
   // the last confirmed snapshot intact until a server read can replace it.
   if (entries.some((entry) => entry.offlinePending)) return;
-  try {
-    // A cursor belongs to the complete snapshot that came with it, not the
-    // shared storage slot. Another tab may have advanced that slot while this
-    // tab was editing. Local writes invalidate their cursor until a full GET.
-    window.localStorage.setItem(
-      workoutCacheKey,
-      JSON.stringify({
-        entries,
-        programmeId,
-        cachedAt: Date.now(),
-        syncedAt: syncedAt ?? null,
-      }),
-    );
-  } catch {
-    // Device storage can be unavailable in private browsing. The server remains authoritative.
+  // A local patch must never inherit a cursor from a different tab.
+  const snapshot = {
+    entries,
+    programmeId,
+    cachedAt: Date.now(),
+    syncedAt: syncedAt ?? null,
+  };
+  if (entries.length < 400) {
+    storeHistory(snapshot);
+    return;
   }
+  const plan = readCachedSessionExercises();
+  const phaseTwo =
+    prefersPhaseTwo(entries, programmeId) &&
+    weeklySummariesForPhase(entries, plan, 1).every((w) => w.sessions === 3);
+  const resume = startupSessionForWeek(
+    entries,
+    plan,
+    scheduledWeekForToday(readCachedSchedule() ?? defaultSchedule, phaseTwo),
+  );
+  storeHistory(snapshot, resume.week);
 }
 
 function readCachedSessionExercises(): SessionExercise[] {
@@ -331,7 +333,9 @@ function cacheSessionExercises(exercises: SessionExercise[]) {
       JSON.stringify(exercises),
     );
   } catch {
-    /* Server data remains authoritative. */
+    warnStorage(
+      'Your plan could not be cached. Stay online to see the latest session changes.',
+    );
   }
 }
 
@@ -694,6 +698,7 @@ function numberOrNull(value: string) {
 }
 
 function entryVolume(entry: WorkoutEntry) {
+  if (isTimedEntry(entry)) return 0;
   return setNumbers.reduce((sum, set) => {
     const weight = entry[`set${set}Weight`];
     const reps = entry[`set${set}Reps`];
@@ -764,13 +769,13 @@ function weeklySummariesForPhase(
   startWeek: number,
   storageWeeks = Array.from({ length: 12 }, (_, index) => startWeek + index),
 ) {
+  const byWeek = indexByWeek(entries.filter((entry) => entry.completed));
+  const plans = indexByWeek(sessionExercises);
   return storageWeeks.map((storageWeek) => {
-    const weekEntries = entries.filter(
-      (entry) => entry.week === storageWeek && entry.completed,
-    );
+    const weekEntries = byWeek.get(storageWeek) ?? [];
     const sessions = days.filter((day) => {
       const required = planForSession(
-        sessionExercises,
+        plans.get(storageWeek) ?? [],
         storageWeek,
         day,
       ).filter((item) => !item.skipped);
@@ -838,18 +843,19 @@ function startupSessionForWeek(
         : latest,
     scheduledWeek,
   );
+  const plans = indexByWeek(sessionExercises);
+  const completed = new Set(
+    completedEntries.map(
+      (entry) => entry.week + '|' + entry.day + '|' + entry.exerciseOrder,
+    ),
+  );
   const startupWeek = findStartupWeek(latestWeek, (week) =>
     days.every((day) => {
-      const required = planForSession(sessionExercises, week, day).filter(
+      const required = planForSession(plans.get(week) ?? [], week, day).filter(
         (item) => !item.skipped,
       );
       return required.every((item) =>
-        completedEntries.some(
-          (entry) =>
-            entry.week === week &&
-            entry.day === day &&
-            entry.exerciseOrder === item.order,
-        ),
+        completed.has(week + '|' + day + '|' + item.order),
       );
     }),
   );
@@ -1051,6 +1057,14 @@ export function WorkoutApp() {
   const [sheetImportError, setSheetImportError] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [storageWarning, setStorageWarning] = useState('');
+  const serverSnapshot = useRef<Pick<
+    HistorySnapshot,
+    'entries' | 'programmeId' | 'syncedAt'
+  > | null>(null);
+  const partialHistory = useRef(false);
+  const startupUntouched = useRef(true);
+  const refreshTimer = useRef<number | undefined>(undefined);
   const [refreshIssue, setRefreshIssue] = useState('');
   const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(null);
   const [saveConflicts, setSaveConflicts] = useState<
@@ -1069,6 +1083,30 @@ export function WorkoutApp() {
   const { pending: pendingWorkouts, refresh: refreshPendingWorkouts } =
     useOutboxSnapshot(readPendingWorkouts);
   const pendingWorkoutCount = pendingWorkouts.length;
+  const { pending: holidayQueue, refresh: refreshHolidayQueue } =
+    useOutboxSnapshot(pendingHoliday);
+  const totalPending = pendingWorkoutCount + holidayQueue.length;
+  const retryableHoliday = holidayQueue.filter((item) => !item.blocked).length;
+  const retryHoliday = useCallback(async () => {
+    await syncHolidayQueue();
+    refreshHolidayQueue();
+  }, [refreshHolidayQueue]);
+  useEffect(() => {
+    if (holidayMode) return;
+    const update = (event: StorageEvent) => {
+      if (
+        event.key === null ||
+        event.key.startsWith('liftline.outbox.v2.holiday.')
+      )
+        refreshHolidayQueue();
+    };
+    const items = refreshHolidayQueue();
+    if (navigator.onLine && items.some((item) => !item.blocked))
+      void retryHoliday().catch(() => {});
+    window.addEventListener('storage', update);
+    return () => window.removeEventListener('storage', update);
+  }, [holidayMode, refreshHolidayQueue, retryHoliday]);
+  useOutboxRetry(retryHoliday, holidayMode ? 0 : retryableHoliday);
   const [queueIssue, setQueueIssue] = useState<string | null>(null);
   const blockedWorkouts = pendingWorkouts.filter((item) => item.blocked);
   const [personalRecords, setPersonalRecords] = useState<string[]>([]);
@@ -1193,7 +1231,7 @@ export function WorkoutApp() {
     [activeDay, activeWeek, sessionExercises],
   );
   const exercise = (dayExercises[activeIndex] ?? dayExercises[0])!;
-  const existingEntry = exercise
+  const slotEntry = exercise
     ? entryIndex.byWorkout.get(
         workoutKey({
           week: activeWeek,
@@ -1202,6 +1240,11 @@ export function WorkoutApp() {
         }),
       )
     : undefined;
+  const mismatchedEntry =
+    slotEntry &&
+    Boolean(slotEntry.completed || slotEntry.offlinePending) &&
+    !exerciseNameMatches(slotEntry, exercise.name);
+  const existingEntry = mismatchedEntry ? undefined : slotEntry;
   const draftKey = workoutDraftKey(
     activeWeek,
     activeDay,
@@ -1274,6 +1317,7 @@ export function WorkoutApp() {
       cachedEntries?: WorkoutEntry[],
       syncedAt?: string | null,
       cachedProgrammeId?: string,
+      reconcileStartup = false,
     ) => {
       const requestSequence = ++refreshSequence.current;
       const mutation = mutationSequence.current;
@@ -1337,7 +1381,7 @@ export function WorkoutApp() {
       const freshSessionExercises = normaliseSessionExercises(
         data.sessionExercises ?? [],
       );
-      if (programmeChanged) {
+      if (programmeChanged || (reconcileStartup && startupUntouched.current)) {
         const unlocked = weeklySummariesForPhase(
           freshEntries,
           freshSessionExercises,
@@ -1373,14 +1417,43 @@ export function WorkoutApp() {
         setSchedule(data.schedule);
         cacheSchedule(data.schedule);
       }
-      cacheWorkoutEntries(serverEntries, data.cursor, nextProgrammeId);
+      serverSnapshot.current = {
+        entries: serverEntries,
+        syncedAt: data.cursor ?? null,
+        programmeId: nextProgrammeId,
+      };
+      partialHistory.current = false;
       cacheSessionExercises(freshSessionExercises);
+      cacheWorkoutEntries(serverEntries, data.cursor, nextProgrammeId);
       setRefreshIssue('');
+      setStorageWarning((current) =>
+        current.startsWith('Only recent workouts') ? '' : current,
+      );
       setLastRefreshedAt(Date.now());
       return freshEntries;
     },
     [refreshPendingWorkouts],
   );
+
+  const refreshChanges = useCallback(() => {
+    // This is the last complete GET in this tab, never the optimistic UI or a
+    // cursor copied from a different tab. The delta includes our own edits.
+    const base = serverSnapshot.current;
+    return refreshWorkoutData(base?.entries, base?.syncedAt, base?.programmeId);
+  }, [refreshWorkoutData]);
+  function scheduleSaveRefresh() {
+    window.clearTimeout(refreshTimer.current);
+    refreshTimer.current = window.setTimeout(() => {
+      if (latestLifecycle.current.blocked)
+        lifecycleRefresh.current?.trigger('resume');
+      else
+        void refreshChanges().catch(() =>
+          setRefreshIssue(
+            'Couldn’t refresh workouts. Your saved exercise is safe.',
+          ),
+        );
+    }, 3500);
+  }
 
   const flushPendingWorkouts = useCallback(
     () =>
@@ -1397,7 +1470,11 @@ export function WorkoutApp() {
             const response = await fetch('/api/workouts', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(item.payload),
+              body: JSON.stringify({
+                ...item.payload,
+                expectedExercise:
+                  item.payload.expectedExercise ?? item.record.exercise,
+              }),
               signal: AbortSignal.timeout(15_000),
             });
             if (response.ok) {
@@ -1430,13 +1507,16 @@ export function WorkoutApp() {
         }
         const remaining = refreshPendingWorkouts();
         if (remaining.length === 0) {
-          await refreshWorkoutData();
+          await refreshChanges();
           setNotice('Offline workouts are safely synced to Liftline.');
         }
       }),
-    [refreshWorkoutData, refreshPendingWorkouts],
+    [refreshChanges, refreshPendingWorkouts],
   );
-  useOutboxRetry(flushPendingWorkouts, pendingWorkoutCount);
+  useOutboxRetry(
+    flushPendingWorkouts,
+    pendingWorkoutCount - blockedWorkouts.length,
+  );
 
   useEffect(() => {
     if (!programmeMenuOpen) return;
@@ -1459,9 +1539,18 @@ export function WorkoutApp() {
 
   useLayoutEffect(() => {
     let cancelled = false;
+    const touched = () => {
+      startupUntouched.current = false;
+    };
+    const warn = (event: Event) =>
+      setStorageWarning((event as CustomEvent<string>).detail);
+    window.addEventListener(storageWarningEvent, warn);
+    window.addEventListener('pointerdown', touched, true);
+    window.addEventListener('keydown', touched, true);
     markStartup('cache-start');
     const cachedSnapshot = readCachedWorkoutEntries();
     const cachedEntries = cachedSnapshot?.entries ?? null;
+    partialHistory.current = Boolean(cachedSnapshot?.resumeWeek);
     programmeIdRef.current = cachedSnapshot?.programmeId ?? 'initial';
     setProgrammeId(programmeIdRef.current);
     const cachedSessionExercises = readCachedSessionExercises();
@@ -1481,15 +1570,24 @@ export function WorkoutApp() {
         cachedSessionExercises,
         1,
       ).every((week) => week.sessions === 3);
-      const startupSession = startupSessionForWeek(
-        recoveredEntries,
-        cachedSessionExercises,
-        scheduledWeekForToday(
-          cachedSchedule ?? defaultSchedule,
-          cachedPhaseTwoUnlocked &&
-            prefersPhaseTwo(recoveredEntries, programmeIdRef.current),
-        ),
-      );
+      const startupSession = cachedSnapshot?.resumeWeek
+        ? {
+            week: cachedSnapshot.resumeWeek,
+            day: firstIncompleteDayForWeek(
+              recoveredEntries,
+              cachedSessionExercises,
+              cachedSnapshot.resumeWeek,
+            ),
+          }
+        : startupSessionForWeek(
+            recoveredEntries,
+            cachedSessionExercises,
+            scheduledWeekForToday(
+              cachedSchedule ?? defaultSchedule,
+              cachedPhaseTwoUnlocked &&
+                prefersPhaseTwo(recoveredEntries, programmeIdRef.current),
+            ),
+          );
       setActiveWeek(startupSession.week);
       setActiveDay(startupSession.day);
       setActiveIndex(
@@ -1517,12 +1615,36 @@ export function WorkoutApp() {
     if (cachedSessionExercises.length > 0)
       setSessionExercises(cachedSessionExercises);
     setIsOnline(navigator.onLine);
-    setQueueIssue(outboxStorageIssue(window.localStorage));
-    refreshWorkoutData(
-      cachedEntries ?? undefined,
-      cachedSnapshot?.syncedAt,
-      cachedSnapshot?.programmeId,
-    )
+    try {
+      setQueueIssue(outboxStorageIssue(window.localStorage));
+    } catch {
+      setQueueIssue('Device storage unavailable. Stay online to save.');
+    }
+    const load = async () => {
+      const mutation = mutationSequence.current;
+      const cached = cachedSnapshot?.resumeWeek
+        ? await expandHistory(cachedSnapshot)
+        : cachedSnapshot;
+      if (cancelled || mutation !== mutationSequence.current) return;
+      if (cachedSnapshot?.resumeWeek && cached) {
+        partialHistory.current = false;
+        setEntries(
+          programmeOverlay(
+            cached.entries,
+            refreshPendingWorkouts(),
+            cached.programmeId,
+          ),
+        );
+      }
+      serverSnapshot.current = cached;
+      await refreshWorkoutData(
+        cached?.entries,
+        cached?.syncedAt,
+        cached?.programmeId,
+        Boolean(cachedEntries),
+      );
+    };
+    void load()
       .then(() => {
         if (!cancelled) setError('');
       })
@@ -1538,11 +1660,15 @@ export function WorkoutApp() {
         if (!cancelled) setLoading(false);
         if (!cancelled) lifecycleRefresh.current?.resumePending();
       });
-    if (navigator.onLine && pending.length) void flushPendingWorkouts();
+    const retryPending = () =>
+      void flushPendingWorkouts().catch(() =>
+        setRefreshIssue('Reconnect to refresh your saved workouts.'),
+      );
+    if (navigator.onLine && pending.length) retryPending();
 
     const handleOnline = () => {
       setIsOnline(true);
-      void flushPendingWorkouts();
+      retryPending();
     };
     const handleOffline = () => setIsOnline(false);
     const handleStorage = (event: StorageEvent) => {
@@ -1564,6 +1690,10 @@ export function WorkoutApp() {
     window.addEventListener('storage', handleStorage);
     return () => {
       cancelled = true;
+      window.clearTimeout(refreshTimer.current);
+      window.removeEventListener(storageWarningEvent, warn);
+      window.removeEventListener('pointerdown', touched, true);
+      window.removeEventListener('keydown', touched, true);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('storage', handleStorage);
@@ -1587,7 +1717,10 @@ export function WorkoutApp() {
       loading,
     refresh: async () => {
       // Read the snapshot at execution time, not when this listener mounted.
-      const cached = readCachedWorkoutEntries();
+      const summary = readCachedWorkoutEntries();
+      const cached = summary?.resumeWeek
+        ? await expandHistory(summary)
+        : summary;
       await refreshWorkoutData(
         cached?.entries,
         cached?.syncedAt,
@@ -1816,7 +1949,14 @@ export function WorkoutApp() {
       ),
     );
     markStartup('session-recovered');
-  }, [entries, loading, phaseTwoUnlocked, schedule, sessionExercises]);
+  }, [
+    entries,
+    loading,
+    phaseTwoUnlocked,
+    programmeId,
+    schedule,
+    sessionExercises,
+  ]);
 
   const currentSummary = weeklySummaries.find(
     (week) => week.storageWeek === activeWeek,
@@ -2000,6 +2140,7 @@ export function WorkoutApp() {
       week: activeWeek,
       day: activeDay,
       exerciseOrder: exercise.order,
+      expectedExercise: exercise.name,
       set1Weight: numberOrNull(draft.sets[0].weight),
       set1Reps: numberOrNull(draft.sets[0].reps),
       set2Weight: numberOrNull(draft.sets[1].weight),
@@ -2124,7 +2265,8 @@ export function WorkoutApp() {
             : current.filter(
                 (entry) => workoutKey(entry) !== workoutKey(payload),
               );
-          cacheWorkoutEntries(next, undefined, programmeId);
+          if (!partialHistory.current)
+            cacheWorkoutEntries(next, undefined, programmeId);
           return next;
         });
         if (response.status === 409 && data.entry)
@@ -2156,16 +2298,15 @@ export function WorkoutApp() {
       refreshPendingWorkouts();
       setEntries((current) => {
         const refreshed = replaceWorkoutEntry(current, saved);
-        cacheWorkoutEntries(refreshed, undefined, programmeId);
+        if (!partialHistory.current)
+          cacheWorkoutEntries(refreshed, undefined, programmeId);
         return refreshed;
       });
       setNotice(
         `${exercise.name} saved to Liftline${data.sheetSyncQueued ? ' · Sheet sync queued' : ''}`,
       );
       clearDraft();
-      window.setTimeout(() => {
-        void refreshWorkoutData().catch(() => undefined);
-      }, 3500);
+      scheduleSaveRefresh();
       advance();
     } catch (saveError) {
       if (!staged) {
@@ -2286,6 +2427,7 @@ export function WorkoutApp() {
           id: original.id,
           expectedUpdatedAt: original.updatedAt,
           expectedServerRevision: original.serverRevision,
+          expectedContent: workoutContent(original),
         }),
         signal: AbortSignal.timeout(15_000),
       });
@@ -2314,21 +2456,20 @@ export function WorkoutApp() {
       ])[0];
       setEntries((current) => {
         const next = replaceWorkoutEntry(current, saved);
-        cacheWorkoutEntries(next, undefined, editingProgramme);
+        if (!partialHistory.current)
+          cacheWorkoutEntries(next, undefined, editingProgramme);
         return next;
       });
       setLastSave(null);
       setNotice(
         `History corrected · original date preserved${data.sheetSyncQueued ? ' · Sheet sync queued' : ' · Liftline only'}`,
       );
-      window.setTimeout(() => {
-        void refreshWorkoutData().catch(() => undefined);
-      }, 3500);
+      scheduleSaveRefresh();
     } finally {
       mutationSequence.current++;
       // Reconcile an ambiguous network failure as well as a confirmed save.
       // Start after invalidating refreshes launched during the correction.
-      void refreshWorkoutData().catch(() => undefined);
+      void refreshChanges().catch(() => undefined);
     }
   };
 
@@ -2367,7 +2508,8 @@ export function WorkoutApp() {
       };
       setEntries((current) => {
         const next = replaceWorkoutEntry(current, restored);
-        cacheWorkoutEntries(next, undefined, programmeId);
+        if (!partialHistory.current)
+          cacheWorkoutEntries(next, undefined, programmeId);
         return next;
       });
       setPersonalRecordOpen(false);
@@ -2616,6 +2758,8 @@ export function WorkoutApp() {
         }
       >
         <HolidayWorkout
+          mainPending={pendingWorkoutCount}
+          storageWarning={storageWarning}
           appVersion={appVersion}
           isOnline={isOnline}
           onExit={() => setHolidayMode(false)}
@@ -2650,8 +2794,8 @@ export function WorkoutApp() {
               <span
                 className={`flex items-center gap-1.5 font-sans text-xs ${refreshIssue ? 'text-amber-700' : isOnline ? 'text-success' : 'text-destructive'}`}
                 aria-label={`${isOnline ? 'Online' : 'Offline'}. ${
-                  pendingWorkoutCount > 0
-                    ? `${pendingWorkoutCount} changes pending`
+                  totalPending > 0
+                    ? `${totalPending} changes pending`
                     : exerciseDraft.dirty
                       ? exerciseDraft.persisted
                         ? 'Draft saved on this device'
@@ -2665,8 +2809,8 @@ export function WorkoutApp() {
                   className={`size-1.5 rounded-full ${refreshIssue ? 'bg-amber-600' : isOnline ? 'bg-success' : 'bg-destructive'}`}
                   aria-hidden="true"
                 />
-                {pendingWorkoutCount > 0
-                  ? `${pendingWorkoutCount} pending`
+                {totalPending > 0
+                  ? `${totalPending} pending`
                   : exerciseDraft.dirty
                     ? exerciseDraft.persisted
                       ? 'Draft on device'
@@ -2812,6 +2956,11 @@ export function WorkoutApp() {
       </header>
 
       <div className="beta-app-content mx-auto max-w-6xl py-5 md:py-8">
+        {storageWarning && (
+          <output className="mb-3 block rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">
+            {storageWarning}
+          </output>
+        )}
         {refreshIssue && (
           <div
             role="status"
@@ -2864,7 +3013,72 @@ export function WorkoutApp() {
             key={item.key}
             className="mb-3 rounded-xl border border-destructive/30 bg-card p-3 text-sm"
           >
+            <p className="font-semibold break-words">
+              {item.record.exercise} · Week{' '}
+              {displayWeekNumber(item.record.week)} · Day {item.record.day}
+            </p>
+            <p>
+              {loggedSets(item.record)
+                .map((set) => formatSet(item.record, set))
+                .join(' · ')}
+            </p>
             <p>{item.blocked} Your local inputs are kept.</p>
+            <Button
+              variant="outline"
+              className="mt-2 mr-2"
+              disabled={loading || saving || exerciseDraft.dirty}
+              onClick={() => {
+                if (
+                  !window.confirm(
+                    'Move this unsynced exercise to device recovery only? This keeps a local copy and stops retries.',
+                  )
+                )
+                  return;
+                try {
+                  setAsideBlocked('workout', item, localStorage);
+                  const remaining = refreshPendingWorkouts();
+                  setSaveConflicts((current) => {
+                    const next = { ...current };
+                    delete next[item.key];
+                    return next;
+                  });
+                  const base = serverSnapshot.current;
+                  setEntries((current) => {
+                    const withoutPending = current.filter(
+                      (entry) => !entry.offlinePending,
+                    );
+                    const confirmed =
+                      base?.programmeId === programmeId
+                        ? base.entries.filter(
+                            (entry) =>
+                              workoutKey(entry) === workoutKey(item.record),
+                          )
+                        : [];
+                    const restored =
+                      confirmed.length &&
+                      !withoutPending.some(
+                        (entry) =>
+                          workoutKey(entry) === workoutKey(item.record),
+                      )
+                        ? [...withoutPending, ...confirmed]
+                        : withoutPending;
+                    return programmeOverlay(restored, remaining, programmeId);
+                  });
+                  setNotice(
+                    'Moved to device recovery. Export it from Progress → Data.',
+                  );
+                  void refreshChanges().catch(() =>
+                    setRefreshIssue('Reconnect to load saved workouts.'),
+                  );
+                } catch {
+                  setError(
+                    'Could not set this record aside. Export device recovery first.',
+                  );
+                }
+              }}
+            >
+              Move to recovery
+            </Button>
             <Button
               variant="outline"
               className="mt-2"
@@ -2888,18 +3102,33 @@ export function WorkoutApp() {
             </Button>
           </div>
         )}
-        {pendingWorkoutCount > 0 && (
+        {holidayQueue.length > 0 && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card p-3 text-sm">
+            <span>
+              {holidayQueue.length} pending in Holiday
+              {holidayQueue.some((item) => item.blocked)
+                ? ' · Review needed'
+                : ''}
+            </span>
+            <Button variant="outline" onClick={() => setHolidayMode(true)}>
+              Review Holiday
+            </Button>
+          </div>
+        )}
+        {(pendingWorkoutCount > blockedWorkouts.length ||
+          retryableHoliday > 0) && (
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/15 bg-secondary/60 p-3 text-sm">
             <span>
-              {pendingWorkoutCount} changes saved only on this device. Keep
-              Liftline open to sync.
+              {totalPending} changes saved only on this device. Keep Liftline
+              open to sync.
             </span>
             <Button
               variant="outline"
               onClick={() =>
-                void flushPendingWorkouts().catch((error: Error) =>
-                  setError(error.message),
-                )
+                void Promise.all([
+                  flushPendingWorkouts(),
+                  retryHoliday(),
+                ]).catch((error: Error) => setError(error.message))
               }
             >
               Retry sync
@@ -3490,9 +3719,7 @@ export function WorkoutApp() {
                                       className="max-w-full rounded-lg bg-secondary px-2 py-1.5 font-sans text-sm font-medium tabular-nums [overflow-wrap:anywhere]"
                                     >
                                       Set {set.set}:{' '}
-                                      {set.weight == null
-                                        ? `${set.reps} ${exercise.name === 'Plank' ? 'sec' : 'reps'}`
-                                        : `${set.weight} kg × ${set.reps}`}
+                                      {formatSet(previousEntry, set)}
                                       {previousEntry[
                                         `set${set.set as 1 | 2 | 3 | 4 | 5}Rir`
                                       ] != null &&
@@ -3586,9 +3813,10 @@ export function WorkoutApp() {
                                                             className="rounded-md bg-background px-2 py-1 font-sans text-xs font-medium tabular-nums text-foreground"
                                                           >
                                                             Set {set.set}:{' '}
-                                                            {set.weight == null
-                                                              ? `${set.reps} ${/sec/i.test(entry.target) ? 'sec' : 'reps'}`
-                                                              : `${set.weight} kg × ${set.reps}`}
+                                                            {formatSet(
+                                                              entry,
+                                                              set,
+                                                            )}
                                                             {rir != null &&
                                                               ` · RIR ${rir}`}
                                                           </span>
@@ -3647,10 +3875,7 @@ export function WorkoutApp() {
                                   className="rounded-lg border border-amber-200 bg-white px-2 py-1"
                                 >
                                   Saved set {set.set}:{' '}
-                                  {set.weight == null
-                                    ? ''
-                                    : `${set.weight} kg × `}
-                                  {set.reps}
+                                  {formatSet(conflict, set)}
                                   {conflict[`set${set.set}Rir`] != null
                                     ? ` · RIR ${conflict[`set${set.set}Rir`]}`
                                     : ''}
@@ -3689,8 +3914,18 @@ export function WorkoutApp() {
                             </div>
                           </div>
                         )}
+                        {mismatchedEntry && (
+                          <p
+                            role="alert"
+                            className="mb-3 text-sm text-destructive"
+                          >
+                            This slot has a record for {slotEntry.exercise}.
+                            Review pending saves or the session plan before
+                            logging {exercise.name}.
+                          </p>
+                        )}
                         <fieldset
-                          disabled={loading || saving}
+                          disabled={loading || saving || mismatchedEntry}
                           className="min-w-0"
                           aria-label={`Log ${exercise.name}`}
                         >
@@ -3753,7 +3988,10 @@ export function WorkoutApp() {
                                           ? 'Optional'
                                           : ''
                                     }
-                                    timed={exercise.name === 'Plank'}
+                                    timed={isTimedEntry({
+                                      exercise: exercise.name,
+                                      target: exercise.repRange,
+                                    })}
                                     showValidation={
                                       exerciseDraft.showValidation
                                     }

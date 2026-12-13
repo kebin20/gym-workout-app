@@ -377,6 +377,7 @@ test('actual root lifecycle bindings defer initial reads and dirty drafts, then 
     scheduleCacheKey: scheduleKey,
     readCachedWorkoutEntries: () => snapshot,
     refreshWorkoutData: async (...args) => reads.push(args),
+    setStorageWarning: () => {},
     setRefreshIssue: () => {},
     createWorkoutRefreshCoordinator: (options) =>
       createWorkoutRefreshCoordinator({ ...options, now: () => f.now }),

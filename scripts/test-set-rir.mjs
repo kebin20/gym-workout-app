@@ -258,11 +258,17 @@ test('legacy spreadsheet import cannot erase per-set efforts; updated sheet fiel
       set5Reps: null,
     });
     const importer = fixture.load('app/api/workouts/import-sheet/route.ts');
-    const importNow = () =>
+    const importNow = async () =>
       importer.POST(
         new Request('https://liftline.test/api/workouts/import-sheet', {
           method: 'POST',
-          body: JSON.stringify({ keys: ['1|A|1'], overwriteKeys: ['1|A|1'] }),
+          body: JSON.stringify({
+            keys: ['1|A|1'],
+            overwriteKeys: ['1|A|1'],
+            revisions: {
+              '1|A|1': (await (await importer.GET()).json()).items[0].revision,
+            },
+          }),
         }),
       );
     const old = await importNow();

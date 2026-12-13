@@ -98,3 +98,13 @@ export function planForSession(
     custom: Boolean(exercise.custom),
   }));
 }
+
+export function indexByWeek<T extends { week: number }>(rows: T[]) {
+  const weeks = new Map<number, T[]>();
+  for (const row of rows) {
+    const group = weeks.get(row.week);
+    if (group) group.push(row);
+    else weeks.set(row.week, [row]);
+  }
+  return weeks;
+}

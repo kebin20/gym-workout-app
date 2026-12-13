@@ -7,13 +7,32 @@ const margin = { top: 12, right: 24, bottom: 30, left: 56 };
 export default function ExerciseProgressChart({
   data,
 }: {
-  data: { week: number; maxWeight: number; estimatedMax: number }[];
+  data: {
+    week: number;
+    maxWeight: number;
+    estimatedMax: number;
+    timed: boolean;
+    longestHold: number;
+  }[];
 }) {
   const { container, width } = useChartWidth();
   const chartWidth = width - margin.left - margin.right;
   const chartHeight = height - margin.top - margin.bottom;
+  const timed = data.at(-1)?.timed;
+  const primary = timed ? 'longestHold' : 'maxWeight';
+  const describe = (item: (typeof data)[number]) =>
+    timed
+      ? 'Week ' + item.week + ', longest hold ' + item.longestHold + ' seconds'
+      : 'Week ' +
+        item.week +
+        ', top weight ' +
+        item.maxWeight +
+        ' kg, estimated one rep max ' +
+        item.estimatedMax +
+        ' kg';
   const maximum = data.reduce(
-    (highest, item) => Math.max(highest, item.maxWeight, item.estimatedMax),
+    (highest, item) =>
+      Math.max(highest, item[primary], timed ? 0 : item.estimatedMax),
     1,
   );
   const roundedMax = Math.ceil(maximum / 10) * 10 || 10;
@@ -24,7 +43,7 @@ export default function ExerciseProgressChart({
       : (index / (data.length - 1)) * chartWidth);
   const yFor = (value: number) =>
     margin.top + chartHeight - (Math.max(0, value) / roundedMax) * chartHeight;
-  const pointsFor = (key: 'maxWeight' | 'estimatedMax') =>
+  const pointsFor = (key: 'maxWeight' | 'estimatedMax' | 'longestHold') =>
     data.map((item, index) => `${xFor(index)},${yFor(item[key])}`).join(' ');
   const weekTicks = weekTickIndices(data.length, chartWidth);
   const gridValues = [0, 0.25, 0.5, 0.75, 1];
@@ -36,12 +55,15 @@ export default function ExerciseProgressChart({
         aria-hidden="true"
       >
         <span className="flex items-center gap-1.5">
-          <span className="w-5 border-t-2 border-[var(--chart-1)]" /> Top weight
+          <span className="w-5 border-t-2 border-[var(--chart-1)]" />{' '}
+          {timed ? 'Longest hold' : 'Top weight'}
         </span>
-        <span className="flex items-center gap-1.5">
-          <span className="w-5 border-t-2 border-dashed border-[var(--chart-4)]" />{' '}
-          Est. 1RM
-        </span>
+        {!timed && (
+          <span className="flex items-center gap-1.5">
+            <span className="w-5 border-t-2 border-dashed border-[var(--chart-4)]" />{' '}
+            Est. 1RM
+          </span>
+        )}
       </div>
       <svg
         viewBox={`0 0 ${width} ${height}`}
@@ -51,12 +73,7 @@ export default function ExerciseProgressChart({
         <title id="exercise-progress-title">Exercise progress</title>
         <desc id="exercise-progress-description">
           {data.length
-            ? data
-                .map(
-                  (item) =>
-                    `Week ${item.week}: top weight ${item.maxWeight} kilograms, estimated one rep max ${item.estimatedMax} kilograms`,
-                )
-                .join('. ')
+            ? data.map(describe).join('. ')
             : 'No exercise progress has been recorded yet.'}
         </desc>
         {gridValues.map((ratio) => {
@@ -79,7 +96,7 @@ export default function ExerciseProgressChart({
                 fill="var(--muted-foreground)"
                 fontSize="12"
               >
-                {Math.round(roundedMax * ratio)} kg
+                {Math.round(roundedMax * ratio)} {timed ? 's' : 'kg'}
               </text>
             </g>
           );
@@ -87,43 +104,43 @@ export default function ExerciseProgressChart({
         {data.length > 0 && (
           <>
             <polyline
-              points={pointsFor('maxWeight')}
+              points={pointsFor(primary)}
               fill="none"
               stroke="var(--chart-1)"
               strokeWidth="3"
               strokeLinejoin="round"
               strokeLinecap="round"
             />
-            <polyline
-              points={pointsFor('estimatedMax')}
-              fill="none"
-              stroke="var(--chart-4)"
-              strokeWidth="2"
-              strokeDasharray="5 4"
-              strokeLinejoin="round"
-              strokeLinecap="round"
-            />
+            {!timed && (
+              <polyline
+                points={pointsFor('estimatedMax')}
+                fill="none"
+                stroke="var(--chart-4)"
+                strokeWidth="2"
+                strokeDasharray="5 4"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+              />
+            )}
           </>
         )}
         {data.map((item, index) => (
-          <g
-            key={item.week}
-            tabIndex={0}
-            aria-label={`Week ${item.week}: top weight ${item.maxWeight} kilograms, estimated one rep max ${item.estimatedMax} kilograms`}
-          >
-            <title>{`Week ${item.week}: ${item.maxWeight} kg top · ${item.estimatedMax} kg estimated 1RM`}</title>
+          <g key={item.week} tabIndex={0} aria-label={describe(item)}>
+            <title>{describe(item)}</title>
             <circle
               cx={xFor(index)}
-              cy={yFor(item.maxWeight)}
+              cy={yFor(item[primary])}
               r="4"
               fill="var(--chart-1)"
             />
-            <circle
-              cx={xFor(index)}
-              cy={yFor(item.estimatedMax)}
-              r="3"
-              fill="var(--chart-4)"
-            />
+            {!timed && (
+              <circle
+                cx={xFor(index)}
+                cy={yFor(item.estimatedMax)}
+                r="3"
+                fill="var(--chart-4)"
+              />
+            )}
             {weekTicks.has(index) && (
               <text
                 x={xFor(index)}

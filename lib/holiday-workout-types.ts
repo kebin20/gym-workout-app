@@ -31,6 +31,7 @@ export type HolidayWorkoutEntry = {
   updatedAt: string;
   serverRevision?: number;
   offlinePending?: boolean;
+  expectedUpdatedAt?: string | null;
 };
 
 export const holidayWorkoutSelectColumns = `id, session_id AS sessionId,

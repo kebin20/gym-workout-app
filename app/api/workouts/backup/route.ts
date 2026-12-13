@@ -387,18 +387,18 @@ export async function GET() {
         'The complete backup exceeds 8 MB. Export archived programmes individually; no records have been removed.',
       );
     // Preflight the same per-record/chunk budgets used by restore, including
-    // escaped archive JSON strings, before representing a download as usable.
+    // raw archive sizes, before representing a download as usable.
+    for (const archive of archives.results) validateArchive(archive);
     const chunks = [
       entries,
       sessionExercises,
       bodyMetrics,
       readinessChecks,
       holidayEntries,
-      archives,
     ].reduce(
       (count, result) =>
         count + jsonBackupChunks(result.results as object[]).length,
-      0,
+      archives.results.length,
     );
     if (chunks + 3 > 45)
       throw new Error(
@@ -522,7 +522,6 @@ export async function POST(request: Request) {
       bodyMeasurements: bodyMetrics.length,
       readinessChecks: readinessChecks.length,
     };
-    if (body.mode !== 'restore') return Response.json({ ok: true, summary });
 
     const now = new Date().toISOString();
     // Adopting a different cycle is only safe on an empty active programme.
@@ -707,19 +706,21 @@ export async function POST(request: Request) {
             ]
           : [];
       }),
-      ...jsonRestoreStatements(
-        env.DB,
-        'programme_archives',
-        {
-          id: 'id',
-          label: 'label',
-          created_at: 'createdAt',
-          snapshot: 'snapshot',
-        },
-        archives,
-        ['id'],
-        true,
-        guard,
+      // Bind the snapshot directly. Encoding it as JSON a second time can
+      // push a valid archive over the single-parameter size limit.
+      ...archives.map((archive) =>
+        env
+          .DB!.prepare(
+            `INSERT INTO programme_archives(id,label,created_at,snapshot)
+         SELECT ?,?,?,? WHERE ${restoreGuardSql} ON CONFLICT(id) DO NOTHING`,
+          )
+          .bind(
+            archive.id,
+            archive.label,
+            archive.createdAt,
+            archive.snapshot,
+            ...guard.args,
+          ),
       ),
       ...(backupProgrammeId !== programmeId
         ? [
@@ -733,6 +734,7 @@ export async function POST(request: Request) {
       throw new Error(
         'This backup exceeds the safe atomic restore budget. Export programmes individually.',
       );
+    if (body.mode !== 'restore') return Response.json({ ok: true, summary });
     if (statements.length > 0) await env.DB.batch(statements);
     if ((await activeProgrammeId(env.DB)) !== backupProgrammeId)
       return Response.json(
